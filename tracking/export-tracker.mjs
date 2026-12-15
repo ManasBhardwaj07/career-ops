@@ -9,7 +9,7 @@
  *   - Excludes sensitive credentials and session data
  */
 
-import { writeFileSync, mkdirSync } from 'fs';
+import { existsSync, writeFileSync, mkdirSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { getDb } from '../db/db.mjs';
@@ -46,6 +46,7 @@ export function formatTrackerStatus(app) {
         case 'CONFIRMED':
             return 'Applied';
         case 'READY_FOR_REVIEW':
+            return 'Ready for Review';
         case 'DRAFTING':
         case 'PORTAL_OPENED':
         case 'FORM_FILLING':
@@ -119,7 +120,7 @@ export function exportApplicationsMarkdown({
 
     // By default, exclude unsubmitted pipeline evaluation items (pipeline leads are not applications)
     if (!filter?.includePipelineEvaluations) {
-        whereClauses.push("a.id NOT LIKE 'app_pipe_%'");
+        whereClauses.push("a.id NOT GLOB 'app_pipe_*'");
     }
 
     if (whereClauses.length > 0) {
@@ -174,8 +175,7 @@ export function exportApplicationsMarkdown({
 
         const statusStr = formatTrackerStatus(app);
 
-        // PDF indicator: Check if resume linked or original historical marker
-        const pdfStr = (app.resume_version_id || app.resume_file_path || app.app_id === 'app_001') ? '✅' : '-';
+        const pdfStr = app.resume_file_path && existsSync(resolve(app.resume_file_path)) ? '✅' : '-';
 
         // Report column: [num](report_path) or -
         let reportStr = '-';
@@ -206,4 +206,10 @@ export function exportApplicationsMarkdown({
         count: apps.length,
         outputPath
     };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    const dryRun = process.argv.includes('--dry-run');
+    const result = exportApplicationsMarkdown({ writeDisk: !dryRun });
+    console.log(`${dryRun ? 'Would export' : 'Exported'} ${result.count} applications to ${result.outputPath}`);
 }

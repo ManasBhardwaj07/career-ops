@@ -25,6 +25,8 @@ const TEST_DB_PATH = resolve(__dirname, 'data/test_orchestrator_e2e.db');
 process.env.CAREER_OPS_TEST = '1';
 process.env.JOB_AGENT_DB_PATH = TEST_DB_PATH;
 
+process.env.CAREER_OPS_RESUME_TEX = resolve(__dirname, 'tests/fixtures/synthetic-resume.tex');
+
 for (const p of [TEST_DB_PATH, `${TEST_DB_PATH}-wal`, `${TEST_DB_PATH}-shm`]) {
     if (existsSync(p)) {
         try { unlinkSync(p); } catch {}
@@ -135,6 +137,7 @@ async function runAllTests() {
     upsertCandidateFact({ id: 'fact-name', category: 'personal', identifier: 'full_name', value: 'Jordan Lee', verified: 1 });
     upsertCandidateFact({ id: 'fact-email', category: 'personal', identifier: 'email', value: 'candidate.synthetic@example.test', verified: 1 });
     upsertCandidateFact({ id: 'fact-phone', category: 'personal', identifier: 'phone', value: '+00-0000000000', verified: 1 });
+    upsertCandidateFact({ id: 'fact-degree', category: 'education', identifier: 'degree', value: 'Synthetic University', verified: 1 });
     upsertCandidateFact({ id: 'fact-10th', category: 'education', identifier: 'tenth_percentage', value: '85', verified: 1 });
     upsertCandidateFact({ id: 'fact-12th', category: 'education', identifier: 'twelfth_percentage', value: '71', verified: 1 });
     upsertCandidateFact({ id: 'fact-cgpa', category: 'education', identifier: 'btech_cgpa', value: '7.46', verified: 1 });
@@ -191,8 +194,16 @@ async function runAllTests() {
         assert.ok(dest.dir.includes('acme-corp'), 'Directory must include company slug');
         assert.ok(dest.dir.includes('job-swe-101'), 'Directory must include job slug');
         assert.strictEqual(dest.fullPath, join(dest.dir, dest.filename));
+
+        assert.strictEqual(getResumeDestinationPath({
+            ...mockJob, title: 'Software Engineer I (Bangalore, India)', location: 'Bengaluru'
+        }).filename, 'Jordan_Lee_Software_Engineer.pdf');
+        assert.strictEqual(getResumeDestinationPath({
+            ...mockJob, title: 'Software Engineer II, Full Stack (Frontend Focused) — Bengaluru', location: 'Bengaluru'
+        }).filename, 'Jordan_Lee_Software_Engineer_Full_Stack_Frontend_Focused.pdf');
     });
 
+    let compiledPdfPath;
     await asyncTest('2.3: generateLatexResume generates valid TeX and compiles PDF with Tectonic', async () => {
         const mockJob = {
             id: 'job-test-backend',
@@ -201,7 +212,8 @@ async function runAllTests() {
         };
         const res = await generateLatexResume({
             variantLabel: 'backend',
-            job: mockJob
+            job: mockJob,
+            dryRun: true
         });
 
         assert.strictEqual(res.validTex, true);
@@ -209,18 +221,13 @@ async function runAllTests() {
         assert.ok(res.compiled, `Compilation failed: ${res.compileError}`);
         assert.ok(existsSync(res.pdfPath), 'Compiled .pdf must exist');
         assert.ok(res.pdfPath.endsWith('Jordan_Lee_Backend_Engineer.pdf'), 'PDF filename must match role');
+        compiledPdfPath = res.pdfPath;
     });
 
     test('2.4: validateCompiledPdf verifies PDF integrity, 1-page budget and candidate facts', () => {
-        const mockJob = {
-            id: 'job-test-backend',
-            company_name: 'Initech',
-            title: 'Backend Engineer'
-        };
-        const dest = getResumeDestinationPath(mockJob);
-        assert.ok(existsSync(dest.fullPath), 'PDF file must exist from previous step');
+        assert.ok(compiledPdfPath && existsSync(compiledPdfPath), 'PDF file must exist from previous step');
 
-        const val = validateCompiledPdf(dest.fullPath);
+        const val = validateCompiledPdf(compiledPdfPath);
         assert.strictEqual(val.valid, true);
         assert.strictEqual(val.pageCount, 1, 'Must strictly satisfy 1-page layout budget');
         assert.ok(val.fileSizeBytes >= 10240, 'PDF must be >= 10KB');
@@ -325,6 +332,7 @@ async function runAllTests() {
             <form id="apply-form">
                 <label for="name">Full Name *</label><input id="name" name="name" required />
                 <label for="email">Email *</label><input id="email" name="email" type="email" required />
+                <label for="resume">Resume</label><input id="resume" name="resume" type="file" required />
                 <label for="custom_secret">Custom Secret Passcode *</label><input id="custom_secret" name="custom_secret" required />
                 <button type="submit" id="submit-btn">Submit Application</button>
             </form>
@@ -338,6 +346,7 @@ async function runAllTests() {
                 <label for="name">Full Name *</label><input id="name" name="name" required />
                 <label for="email">Email *</label><input id="email" name="email" type="email" required />
                 <label for="phone">Phone *</label><input id="phone" name="phone" required />
+                <label for="resume">Resume</label><input id="resume" name="resume" type="file" required />
                 <button type="submit" id="submit-btn">Submit Application</button>
             </form>
         </body></html>

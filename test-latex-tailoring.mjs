@@ -213,7 +213,7 @@ runTest('JD 1 (Backend Engineer): Tailors projects prioritizing Project Beta & P
     assert(betaPos < alphaPos, 'Project Beta should appear before Project Alpha for Backend JD');
 });
 
-runTest('JD 2 (Fullstack Developer): Tailors projects prioritizing Core 3 (Project Alpha, Project Beta, Project Gamma)', () => {
+runTest('JD 2 (Fullstack Developer): Includes the three relevant projects in newest-first order', () => {
     const fullstackJob = {
         title: 'Fullstack Product Engineer',
         description: 'Building web applications with React, Next.js, TypeScript, PostgreSQL, and Stripe payments.'
@@ -221,18 +221,13 @@ runTest('JD 2 (Fullstack Developer): Tailors projects prioritizing Core 3 (Proje
 
     const res = buildTailoredResumeTex({ job: fullstackJob });
     assert.strictEqual(res.variantLabel, RESUME_VARIANTS.FULLSTACK);
-    // Standard Fullstack uses the core 3: Project Alpha -> Project Beta -> Project Gamma
-    assert(res.projectOrder[0].includes('Project Alpha'), `Expected Project Alpha first, got ${res.projectOrder[0]}`);
-    assert(res.projectOrder[1].includes('Project Beta'), `Expected Project Beta second, got ${res.projectOrder[1]}`);
-    assert(res.projectOrder[2].includes('Project Gamma'), `Expected Project Gamma third, got ${res.projectOrder[2]}`);
+    assert.deepStrictEqual(res.projectOrder, [projectBeta.title, projectGamma.title, projectAlpha.title]);
     assert.strictEqual(res.onePageBudgetPassed, true);
 
-    // Verify golden diff: Project Alpha appears before Project Beta, which appears before Project Gamma
     const alphaPos = res.tex.indexOf('Project Alpha');
     const betaPos = res.tex.indexOf('Project Beta');
     const gammaPos = res.tex.indexOf('Project Gamma');
-    assert(alphaPos < betaPos, 'Project Alpha should appear before Project Beta for Fullstack JD');
-    assert(betaPos < gammaPos, 'Project Beta should appear before Project Gamma for Fullstack JD');
+    assert(betaPos >= 0 && betaPos < gammaPos && gammaPos < alphaPos);
 });
 
 runTest('JD 2B (Real-Time Fullstack / Socket.IO): Replaces Project Beta with Project Delta when JD specifically requires it', () => {
@@ -243,11 +238,7 @@ runTest('JD 2B (Real-Time Fullstack / Socket.IO): Replaces Project Beta with Pro
 
     const res = buildTailoredResumeTex({ job: realtimeJob });
     assert.strictEqual(res.variantLabel, RESUME_VARIANTS.FULLSTACK);
-    // Project Beta is replaced by Project Delta; Project Alpha and Project Gamma cover the rest
-    assert(res.projectOrder[0].includes('Project Alpha'), `Expected Project Alpha first, got ${res.projectOrder[0]}`);
-    assert(res.projectOrder[1].includes('Project Delta'), `Expected Project Delta second, got ${res.projectOrder[1]}`);
-    assert(res.projectOrder[2].includes('Project Gamma'), `Expected Project Gamma third, got ${res.projectOrder[2]}`);
-    assert.strictEqual(res.projectOrder.some(p => p.includes('Project Beta')), false, 'Project Beta should be replaced by Project Delta');
+    assert.deepStrictEqual(res.projectOrder, [projectGamma.title, projectAlpha.title, projectDelta.title]);
     assert.strictEqual(res.onePageBudgetPassed, true);
     assert(res.tex.includes('Socket.IO'), 'Tailored TeX must include Socket.IO bullet');
 });
@@ -264,6 +255,16 @@ runTest('JD 3 (Platform/DevOps Engineer): Tailors projects prioritizing Azure VM
     assert(res.projectOrder[0].includes('Project Beta') || res.projectOrder[0].includes('Project Gamma'));
     assert(res.tex.includes('Azure VM behind Caddy with auto-TLS'));
     assert.strictEqual(res.onePageBudgetPassed, true);
+});
+
+runTest('JD keywords prioritize verified bullets and leave unsupported tools out of the resume', () => {
+    const { selectedBullets, skillsAnalysis, tex } = buildTailoredResumeTex({
+        job: { title: 'Platform Engineer', description: 'Docker, Azure, Vitest, and Terraform' }
+    });
+    assert.strictEqual(selectedBullets[0], projectBeta.allowedBullets[2]);
+    assert(skillsAnalysis.matchedSkills.includes('Vitest'));
+    assert(skillsAnalysis.claimsExcluded.includes('Terraform'));
+    assert.doesNotMatch(tex, /\bTerraform\b/);
 });
 
 console.log('\n--- 3. 1-Page Budget Enforcement ---');
@@ -341,7 +342,7 @@ await runTestAsync('Tectonic compiles Fullstack tailored resume containing Proje
         assert.strictEqual(result.compiled, true, `Compilation failed: ${result.compileError}`);
         assert.strictEqual(result.engine, 'tectonic');
         assert(fs.existsSync(result.pdfPath), `PDF was not written to ${result.pdfPath}`);
-        assert(result.projectOrder[1].includes('Project Delta'), 'Project Delta must be in the project order');
+        assert(result.projectOrder[2].includes('Project Delta'), 'Project Delta must be included in date order');
         assert.strictEqual(result.onePageBudgetPassed, true);
     } finally {
         if (fs.existsSync(tmpDir)) {

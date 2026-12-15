@@ -8,11 +8,13 @@
  */
 
 import { canProceedToSubmit } from './policy.mjs';
-import { confirmSubmission } from './confirm-submission.mjs';
+import { clickAuthorizedSubmit } from '../browser/submit-lock.mjs';
+import { confirmSubmission, hasVisibleCaptcha } from './confirm-submission.mjs';
 import {
     updateApplicationState,
     updateApplicationExecution,
     updateRecruitmentOutcome,
+    getApplication,
     useSubmissionAuthorization,
     runInTransaction,
     APPLICATION_STATES,
@@ -60,55 +62,52 @@ export async function submitApplication(page, {
         };
     }
 
-    // 2. State Transition: READY_FOR_REVIEW -> SUBMISSION_APPROVED
-    updateApplicationState(application.id, APPLICATION_STATES.SUBMISSION_APPROVED, {
-        actor: activeAuth.authorized_by || 'user',
-        eventType: 'submission_approved',
-        message: `Submission approved under authorization ${activeAuth.id}`,
-        payload: { authorizationId: activeAuth.id }
-    });
-
-    // 3. Locate & Verify Submit Button (before entering SUBMITTING)
+    // Locate the submit control before consuming authorization.
+    if (await hasVisibleCaptcha(page)) {
+        return {
+            status: APPLICATION_STATES.NEEDS_USER_INPUT,
+            blockedBy: 'CAPTCHA',
+            reason: 'A CAPTCHA is already visible. Applicant verification is required.'
+        };
+    }
     const submitBtn = await adapter.findSubmitButton(page);
     if (!submitBtn) {
-        updateApplicationState(application.id, APPLICATION_STATES.UNCERTAIN_OUTCOME, {
-            actor: 'system',
-            eventType: 'submit_button_missing',
-            message: 'Failed to locate submit button in DOM after approval'
-        });
         throw new Error('Submit button could not be located on page');
     }
 
     if (submitBtn.disabled) {
-        updateApplicationState(application.id, APPLICATION_STATES.READY_FOR_REVIEW, {
-            actor: 'system',
-            eventType: 'submit_button_disabled',
-            message: 'Submit button is disabled in DOM; form may be incomplete'
-        });
         throw new Error('Submit button is disabled on page');
     }
 
-    // 4. State Transition: SUBMISSION_APPROVED -> SUBMITTING (before clicking Submit!)
-    updateApplicationState(application.id, APPLICATION_STATES.SUBMITTING, {
-        actor: 'system',
-        eventType: 'submitting_started',
-        message: 'Final submission action initiated'
+    // Consume the authorization and record the attempt before the external side effect.
+    runInTransaction(() => {
+        if (getApplication(application.id)?.state !== APPLICATION_STATES.READY_FOR_REVIEW) {
+            throw new Error('Application is no longer ready for review.');
+        }
+        if (!useSubmissionAuthorization(activeAuth.id)) {
+            throw new Error('Submission authorization has expired or was already consumed.');
+        }
+        updateApplicationState(application.id, APPLICATION_STATES.SUBMISSION_APPROVED, {
+            actor: activeAuth.authorized_by || 'user',
+            eventType: 'submission_approved',
+            message: `Submission approved under authorization ${activeAuth.id}`,
+            payload: { authorizationId: activeAuth.id }
+        });
+        updateApplicationState(application.id, APPLICATION_STATES.SUBMITTING, {
+            actor: 'system',
+            eventType: 'submitting_started',
+            message: 'Final submission action initiated'
+        });
+        updateApplicationExecution(application.id, {
+            submission_authorization_id: activeAuth.id,
+            submission_authorized_at: new Date().toISOString(),
+            submission_authorized_by: activeAuth.authorized_by || 'user'
+        });
     });
-
-    updateApplicationExecution(application.id, {
-        submission_authorization_id: activeAuth.id,
-        submission_authorized_at: new Date().toISOString(),
-        submission_authorized_by: activeAuth.authorized_by || 'user'
-    });
-
-    // 5. Pre-submission Authorization Consumption (Crash & Disconnection Safety)
-    // The authorization is consumed BEFORE triggering the external side-effect
-    // so that an interrupted or ambiguous attempt cannot be replayed without manual reconciliation.
-    useSubmissionAuthorization(activeAuth.id);
 
     try {
         if (logger) logger(`[Submitting] Clicking submit button: ${submitBtn.selector}`);
-        await page.click(submitBtn.selector);
+        await clickAuthorizedSubmit(page, submitBtn.selector);
 
         // 6. Confirm Outcome
         const outcome = await confirmSubmission(page, adapter, {
@@ -192,6 +191,7 @@ export async function submitApplication(page, {
 
             return {
                 status: APPLICATION_STATES.UNCERTAIN_OUTCOME,
+                ...(outcome.blockedBy ? { blockedBy: outcome.blockedBy } : {}),
                 reason: outcome.reason,
                 finalUrl: outcome.finalUrl,
                 receiptScreenshotPath: outcome.receiptScreenshotPath || null

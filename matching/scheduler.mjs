@@ -13,6 +13,7 @@ import { resolve } from 'path';
 import { mkdirSync, appendFileSync } from 'fs';
 import {
     getJob,
+    computeJobContentHash,
     getCandidateFacts,
     insertJobEvaluationRun,
     getLatestEvaluationRun,
@@ -27,19 +28,24 @@ import {
     APPLICATION_STATES
 } from '../db/repo.mjs';
 import { evaluateJobOffer } from './pipeline.mjs';
+import { candidateThresholds, isVerifiedFact } from '../config/candidate-profile.mjs';
 import { verifyJobBatch, isJobVerifiedActive } from '../verification/verify-jobs.mjs';
 import { runCrawlManager } from '../discovery/crawler/crawl-manager.mjs';
 import { runScanner } from '../scan-sqlite.mjs';
 
-const EVAL_VERSION = '3B.1.0';
+const EVAL_VERSION = '3B.1.2';
 
 /**
  * Computes an input fingerprint for idempotency
  */
-export function computeEvaluationFingerprint(job, candidateFacts) {
-    const jobContent = `${job.title || ''}|${job.location || ''}|${job.remote_type || ''}|${job.description || ''}`;
-    const factContent = candidateFacts.map(f => `${f.id}:${f.value}`).sort().join(';');
-    return createHash('sha256').update(`${EVAL_VERSION}|${jobContent}|${factContent}`).digest('hex').slice(0, 16);
+export function computeEvaluationFingerprint(job, candidateFacts, thresholds = candidateThresholds(candidateFacts), options = {}) {
+    const jobContent = job.content_hash || computeJobContentHash(job);
+    const factContent = candidateFacts.filter(isVerifiedFact).map(f => `${f.id}:${f.value}`).sort().join(';');
+    return createHash('sha256').update(JSON.stringify([
+        options.evalVersion || EVAL_VERSION, jobContent, factContent, thresholds,
+        options.requireVerifiedActive ? Boolean(options.isVerifiedActive) : null,
+        options.evidenceRecords ?? null
+    ])).digest('hex').slice(0, 16);
 }
 
 function supportsNotEvaluatedTier2(db) {
@@ -52,8 +58,15 @@ export { getEffectiveTier2Eligibility };
 /**
  * Evaluates a single job by ID and persists result to job_evaluation_runs
  */
-export async function evaluateJob(jobId, {
+export async function evaluateJob(jobId, options = {}) {
+    const job = getJob(jobId);
+    if (!job) throw new Error(`Job not found: ${jobId}`);
+    return evaluateLoadedJob(job, options);
+}
+
+function evaluateLoadedJob(job, {
     candidateFacts = null,
+    preparedThresholds = null,
     evidenceRecords = null,
     dryRun = false,
     forceReeval = false,
@@ -61,15 +74,12 @@ export async function evaluateJob(jobId, {
     notes = null,
     requireVerifiedActive = false
 } = {}) {
-    const job = getJob(jobId);
-    if (!job) {
-        throw new Error(`Job not found: ${jobId}`);
-    }
-
     const facts = candidateFacts || getCandidateFacts();
-    const inputHash = computeEvaluationFingerprint(job, facts);
-
+    const thresholds = preparedThresholds || candidateThresholds(facts);
     const isVerifiedActive = isJobVerifiedActive(job);
+    const inputHash = computeEvaluationFingerprint(job, facts, thresholds, {
+        evalVersion, requireVerifiedActive, isVerifiedActive, evidenceRecords
+    });
 
     // Check idempotency: if latest evaluation has same fingerprint, skip repeat insert
     if (!forceReeval && !dryRun) {
@@ -89,7 +99,7 @@ export async function evaluateJob(jobId, {
         }
     }
 
-    const evalResult = evaluateJobOffer(job, facts, evidenceRecords);
+    const evalResult = evaluateJobOffer(job, facts, evidenceRecords, { thresholds });
 
     // Verification Gating: A job must have a successful, sufficiently recent verification result
     // before it can receive an APPLY recommendation
@@ -168,23 +178,26 @@ export async function deduplicateBatch({ companyId = null, dryRun = false } = {}
         dryRun
     };
 
-    for (const job of jobs) {
-        if (!dryRun) {
-            const dups = findCrossSourceDuplicates(job);
-            if (dups.length > 0) {
-                summary.duplicatesFound += dups.length;
-                summary.duplicatePairs.push({ jobId: job.id, duplicateOf: dups });
-            }
-        } else {
-            const rows = db.prepare(`
-                SELECT id FROM job_postings
-                WHERE company_id = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ?
-            `).all(job.company_id, job.title, job.id);
-            if (rows.length > 0) {
-                summary.duplicatesFound += rows.length;
-                summary.duplicatePairs.push({ jobId: job.id, duplicateOf: rows.map(r => r.id) });
-            }
+    const recordMatches = (job, ids) => {
+        if (ids.length > 0) {
+            summary.duplicatesFound += ids.length;
+            summary.duplicatePairs.push({ jobId: job.id, duplicateOf: ids });
         }
+    };
+    if (dryRun) {
+        const findMatches = db.prepare(`
+            SELECT id FROM job_postings
+            WHERE company_id = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ?
+        `);
+        for (const job of jobs) {
+            const rows = findMatches.all(job.company_id, job.title, job.id);
+            recordMatches(job, rows.map(row => row.id));
+        }
+    } else {
+        // Commit suggestions once per batch to avoid a disk sync for every new pair.
+        runInTransaction(() => {
+            for (const job of jobs) recordMatches(job, findCrossSourceDuplicates(job));
+        });
     }
 
     return summary;
@@ -202,6 +215,7 @@ export async function evaluateBatch({
 } = {}) {
     const db = getDb();
     const facts = getCandidateFacts();
+    const preparedThresholds = candidateThresholds(facts);
 
     let query = `
         SELECT * FROM job_postings
@@ -253,8 +267,9 @@ export async function evaluateBatch({
                 continue;
             }
 
-            const res = await evaluateJob(job.id, {
+            const res = evaluateLoadedJob(job, {
                 candidateFacts: facts,
+                preparedThresholds,
                 dryRun,
                 forceReeval,
                 requireVerifiedActive

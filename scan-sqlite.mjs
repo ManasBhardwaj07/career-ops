@@ -258,7 +258,7 @@ function resolveFeedEmployerId(employerName, sourceType, { dryRun = false } = {}
 /**
  * Shared job persistence + cross-source deduplication + title evaluation helper.
  */
-function persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer = false }) {
+function persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer = false, onJobUpsert }) {
     let inserted = 0;
     let updated = 0;
     let unchanged = 0;
@@ -277,6 +277,7 @@ function persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer = fa
         let upsertRes = { status: 'unchanged', isNew: false, contentChanged: false, snapshotCreated: false };
         if (!dryRun) {
             upsertRes = upsertJobPosting(targetJob);
+            onJobUpsert(targetJob.id, upsertRes);
         }
 
         if (upsertRes.status === 'inserted') inserted++;
@@ -317,6 +318,7 @@ export async function runScanner({
     filterSource = null,
     feedsOnly = false,
     includeFeeds = true,
+    atsOnly = false,
     forceRateLimit = false,
     fetchFn = fetch,
     timeoutMs = 10000,
@@ -356,7 +358,7 @@ export async function runScanner({
             .filter(Boolean);
 
     let feedTargets = [];
-    if (includeFeeds && !filterCompany && !isStartupSourceFilter) {
+    if (includeFeeds && !atsOnly && !filterCompany && !isStartupSourceFilter) {
         if (configuredFeeds.length > 0) {
             feedTargets = configuredFeeds
                 .filter(f => f && f.enabled !== false && f.provider)
@@ -371,7 +373,7 @@ export async function runScanner({
     }
 
     let startupTargets = [];
-    if (includeFeeds && !feedsOnly && !filterCompany && !isPublicFeedFilter) {
+    if (includeFeeds && !atsOnly && !feedsOnly && !filterCompany && !isPublicFeedFilter) {
         if (configuredStartupSources.length > 0) {
             startupTargets = configuredStartupSources
                 .filter(s => s && s.enabled !== false && s.provider)
@@ -409,10 +411,16 @@ export async function runScanner({
         byCompany: {},
         byFeed: {}
     };
+    // The same canonical posting can be refreshed by a startup lead and its employer ATS board.
+    const jobWrites = new Map();
+    const onJobUpsert = (jobId, { previousHash, contentHash }) => {
+        const first = jobWrites.get(jobId);
+        jobWrites.set(jobId, { before: first ? first.before : previousHash, after: contentHash });
+    };
 
     // ── A. Tracked Companies (Single-Employer ATS Boards) ─────────────────────
 
-    for (const comp of targets) {
+    async function scanCompany(comp) {
         const cid = `company-${slugify(comp.name)}`;
         const { type, target } = comp._ats;
 
@@ -438,7 +446,7 @@ export async function runScanner({
         if (!permitted) {
             console.log(`  ⛔ ${comp.name}: Skipped (lifecycle/monitoring/source policy not permitted for recurring scan)`);
             summary.skippedPolicy++;
-            continue;
+            return;
         }
 
         summary.scanned++;
@@ -482,7 +490,7 @@ export async function runScanner({
                     error_details: errDetail
                 });
             }
-            continue;
+            return;
         }
 
         const jobs = fetchResult.jobs || [];
@@ -496,7 +504,7 @@ export async function runScanner({
         summary.invalidCount += invalidCount;
         summary.duplicateInSourceCount += duplicateInSourceCount;
 
-        const stats = persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer: false });
+        const stats = persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer: false, onJobUpsert });
 
         summary.insertedCount += stats.inserted;
         summary.updatedCount += stats.updated;
@@ -536,6 +544,19 @@ export async function runScanner({
                 errors: 0,
                 is_complete: fetchResult.isComplete === false ? 0 : 1
             });
+        }
+    }
+
+    // Independent board fetches can overlap. Each board persists its updates
+    // synchronously and uses the same source policy and telemetry logic.
+    const concurrency = atsOnly ? 4 : 1;
+    for (let i = 0; i < targets.length; i += concurrency) {
+        const batch = targets.slice(i, i + concurrency);
+        const outcomes = await Promise.allSettled(batch.map(scanCompany));
+        for (const [index, outcome] of outcomes.entries()) {
+            if (outcome.status === 'rejected') {
+                summary.errors.push({ company: batch[index].name, error: outcome.reason?.message || String(outcome.reason) });
+            }
         }
     }
 
@@ -653,7 +674,7 @@ export async function runScanner({
         summary.invalidCount += invalidCount;
         summary.duplicateInSourceCount += duplicateInSourceCount;
 
-        const stats = persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer: true });
+        const stats = persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer: true, onJobUpsert });
 
         summary.insertedCount += stats.inserted;
         summary.updatedCount += stats.updated;
@@ -728,7 +749,8 @@ export async function runScanner({
                 ...(srcCfg.options || {}),
                 dryRun,
                 fetchFn,
-                timeoutMs
+                timeoutMs,
+                onJobUpsert
             });
 
             const jobs = res?.jobs || [];
@@ -752,13 +774,13 @@ export async function runScanner({
                 }
             }
 
-            const fetchedCount = res.commentsInspected ?? res.jobsFetchedFromAts ?? jobs.length;
-            const normalizedCount = jobs.length;
-            const inserted = res.jobsInserted ?? 0;
-            const updated = res.jobsUpdated ?? 0;
-            const unchanged = res.jobsUnchanged ?? 0;
+            const fetchedCount = (res.commentsInspected ?? res.jobsFetchedFromAts ?? jobs.length) + (res.atsJobsFetched ?? 0);
+            const normalizedCount = jobs.length + (res.atsJobsNormalized ?? 0);
+            const inserted = (res.jobsInserted ?? 0) + (res.atsJobsInserted ?? 0);
+            const updated = (res.jobsUpdated ?? 0) + (res.atsJobsUpdated ?? 0);
+            const unchanged = (res.jobsUnchanged ?? 0) + (res.atsJobsUnchanged ?? 0);
             const crossDups = res.crossSourceDuplicates ?? 0;
-            const invalid = res.commentsRejected ?? ((res.blockedUrls || 0) + (res.robotsBlocked || 0));
+            const invalid = (res.commentsRejected ?? ((res.blockedUrls || 0) + (res.robotsBlocked || 0))) + (res.atsInvalidCount ?? 0);
 
             summary.fetchedCount += fetchedCount;
             summary.normalizedCount += normalizedCount;
@@ -800,6 +822,18 @@ export async function runScanner({
     console.log(`\n==================================================`);
     console.log(`📊 Scan Complete Summary`);
     console.log(`==================================================`);
+    if (!dryRun) {
+        summary.repeatedJobWrites = summary.insertedCount + summary.updatedCount + summary.unchangedCount - jobWrites.size;
+        summary.insertedCount = 0;
+        summary.updatedCount = 0;
+        summary.unchangedCount = 0;
+        for (const { before, after } of jobWrites.values()) {
+            if (before === undefined) summary.insertedCount++;
+            else if (before !== after) summary.updatedCount++;
+            else summary.unchangedCount++;
+        }
+    }
+
     console.log(`Companies Scanned:                  ${summary.scanned} (Skipped Policy: ${summary.skippedPolicy})`);
     console.log(`Public Feeds Scanned:               ${summary.feedsScanned} (Skipped Rate Limit: ${summary.skippedRateLimit}, Blocked Creds: ${summary.blockedCredentials.length})`);
     console.log(`Fetched from Sources:               ${summary.fetchedCount}`);
@@ -828,6 +862,7 @@ async function main() {
     const dryRun = args.includes('--dry-run');
     const feedsOnly = args.includes('--feeds-only');
     const noFeeds = args.includes('--no-feeds');
+    const atsOnly = args.includes('--ats-only') || args.includes('--fast');
     const forceRateLimit = args.includes('--force-rate-limit');
 
     const cf = args.indexOf('--company');
@@ -843,6 +878,7 @@ async function main() {
             filterSource,
             feedsOnly,
             includeFeeds: !noFeeds,
+            atsOnly,
             forceRateLimit
         });
     } finally {

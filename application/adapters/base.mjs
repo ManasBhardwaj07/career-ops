@@ -8,6 +8,7 @@
 import { detectFields } from '../detection/detect-fields.mjs';
 import { fillApplicationFields } from '../autofill/fill-fields.mjs';
 import { attachResume } from '../documents/attach-resume.mjs';
+import { installSubmitLock } from '../browser/submit-lock.mjs';
 
 export class BaseApplyAdapter {
     constructor(name, options = {}) {
@@ -71,21 +72,58 @@ export class BaseApplyAdapter {
     }
 
     /**
-     * Clicks "Next" / "Continue" on multi-step forms if present.
+     * Clicks a verified non-submit "Next" / "Continue" control on multi-step forms if present.
+     * Never clicks type="submit" controls and blocks any accidental form submit event.
      */
     async handleNextStep(page) {
-        return page.evaluate(() => {
-            const buttons = Array.from(document.querySelectorAll('button, input[type="button"], a.btn'));
-            const nextBtn = buttons.find(b => {
-                const text = b.innerText.toLowerCase().trim();
-                return (text === 'next' || text === 'continue' || text.includes('next step') || text === 'review');
-            });
+        await installSubmitLock(page);
+        return page.evaluate(async () => {
+            const buttons = Array.from(document.querySelectorAll('button, input[type="button"], a.btn, [role="button"]'));
+            const isNavText = (el) => {
+                const text = (el.innerText || el.value || '').toLowerCase().trim();
+                return text === 'next' || text === 'continue' || text.includes('next step') || text === 'review';
+            };
+            const isSubmitControl = (el) => {
+                const tag = el.tagName;
+                const explicitType = (el.getAttribute('type') || '').toLowerCase().trim();
+                if (el.hasAttribute('formaction')) return true;
+                if (tag === 'INPUT') return explicitType === 'submit';
+                if (tag === 'BUTTON') {
+                    // In HTML, <button> without type inside a <form> defaults to type="submit".
+                    if (explicitType === 'submit') return true;
+                    if (!explicitType && el.closest('form')) return true;
+                    return el.type === 'submit';
+                }
+                return false;
+            };
 
-            if (nextBtn && !nextBtn.disabled) {
-                nextBtn.click();
-                return { clicked: true, buttonText: nextBtn.innerText.trim() };
+            const candidate = buttons.find(b => !b.disabled && isNavText(b));
+            if (!candidate) return { clicked: false };
+
+            const buttonText = (candidate.innerText || candidate.value || '').trim();
+            if (isSubmitControl(candidate)) {
+                return {
+                    clicked: false,
+                    skippedSubmitControl: true,
+                    buttonText,
+                    reason: `Skipped "${buttonText}" because it is a submit control`
+                };
             }
-            return { clicked: false };
+
+            const lock = window[Symbol.for('career-ops.submit-lock')];
+            const before = lock.blocked;
+            candidate.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            if (lock.blocked > before) {
+                return {
+                    clicked: false,
+                    blockedSubmit: true,
+                    buttonText,
+                    reason: `Blocked "${buttonText}" because clicking it triggered a form submit event`
+                };
+            }
+
+            return { clicked: true, buttonText };
         });
     }
 

@@ -10,14 +10,15 @@
  *   - Golden diff generation for Backend, Fullstack, and Platform/DevOps JDs
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync } from 'fs';
 import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { RESUME_VARIANTS, determineVariant } from './select-variant.mjs';
+import { RESUME_VARIANTS, determineVariant, getResumeCacheCandidates } from './select-variant.mjs';
 import { validatePdf, validateCompiledPdf, extractLinksFromPdf, resolveRuntimeCandidateIdentity } from './validate-pdf.mjs';
-import { insertResumeVersion } from '../db/repo.mjs';
+import { getEvidenceForFact, insertResumeVersion } from '../db/repo.mjs';
+import { isVerifiedFact, loadCandidateProfiles, profileValue } from '../config/candidate-profile.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -94,14 +95,16 @@ export function calculatePdfHash(pdfPathOrBuffer) {
  * Verifies that the PDF on disk is byte-identical to the registered version.
  * Throws an error if any tampering or post-registration modification is detected (Part H.5).
  */
-export function verifyResumeIntegrity(resumeVersion, pdfPath) {
+export function verifyResumeIntegrity(resumeVersion, pdfPathOrBuffer) {
     if (!resumeVersion) throw new Error('Resume version record is required for integrity verification');
-    if (!existsSync(pdfPath)) throw new Error(`Resume PDF file not found at: ${pdfPath}`);
+    if (!Buffer.isBuffer(pdfPathOrBuffer) && !existsSync(pdfPathOrBuffer)) {
+        throw new Error(`Resume PDF file not found at: ${pdfPathOrBuffer}`);
+    }
 
-    const actualHash = calculatePdfHash(pdfPath);
-    let expectedHash = null;
+    const actualHash = calculatePdfHash(pdfPathOrBuffer);
+    let expectedHash = resumeVersion.file_hash || resumeVersion.sha256;
 
-    if (resumeVersion.tailoring_facts_json) {
+    if (!expectedHash && resumeVersion.tailoring_facts_json) {
         try {
             const facts = typeof resumeVersion.tailoring_facts_json === 'string'
                 ? JSON.parse(resumeVersion.tailoring_facts_json)
@@ -110,8 +113,11 @@ export function verifyResumeIntegrity(resumeVersion, pdfPath) {
         } catch { }
     }
 
-    if (expectedHash && actualHash !== expectedHash) {
-        throw new Error(`Resume integrity violation: PDF at ${pdfPath} (hash: ${actualHash}) does not match registered hash (${expectedHash}). Post-registration modification detected.`);
+    if (typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedHash.trim())) {
+        throw new Error('Resume integrity violation: registered SHA-256 digest is missing or invalid.');
+    }
+    if (actualHash !== expectedHash.trim().toUpperCase()) {
+        throw new Error(`Resume integrity violation: PDF SHA-256 ${actualHash} does not match the registered digest.`);
     }
 
     return {
@@ -178,7 +184,21 @@ export const VERIFIED_FACTS_CORPUS = Object.freeze({
  * Validates that all bullets and claims in a generated resume trace to verified candidate facts.
  * Throws AntiFabricationViolationError if any forbidden or ungrounded statement is found (R16).
  */
-export function validateGrounding(bullets = [], { candidateFacts = null } = {}) {
+export function validateGrounding(bullets = [], { candidateFacts = null, evidenceRecords = null } = {}) {
+    const normalize = text => typeof text === 'string'
+        ? text.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase()
+        : '';
+    const allowed = Object.values(VERIFIED_FACTS_CORPUS.projects).flatMap(project => project.allowedBullets);
+    const verifiedFacts = (candidateFacts ?? []).filter(isVerifiedFact);
+    const verifiedFactIds = new Set(verifiedFacts.map(fact => fact.id).filter(Boolean));
+    const records = evidenceRecords ?? [...verifiedFactIds].flatMap(getEvidenceForFact);
+    const groundedText = new Set([
+        ...allowed,
+        ...verifiedFacts.map(fact => fact.value),
+        ...records.filter(record => isVerifiedFact(record) && verifiedFactIds.has(record.fact_id))
+            .map(record => record.description)
+    ].map(normalize).filter(Boolean));
+
     for (const bullet of bullets) {
         const text = String(bullet);
 
@@ -193,17 +213,7 @@ export function validateGrounding(bullets = [], { candidateFacts = null } = {}) 
             }
         }
 
-        // 2. Validate that bullet matches one of the canonical verified bullet patterns
-        const allAllowedBullets = Object.values(VERIFIED_FACTS_CORPUS.projects)
-            .flatMap(p => p.allowedBullets);
-
-        const isKnownBullet = allAllowedBullets.some(allowed => {
-            const normAllowed = allowed.toLowerCase().replace(/[^a-z0-9]/g, '');
-            const normText = text.toLowerCase().replace(/[^a-z0-9]/g, '');
-            return normAllowed === normText || normText.includes(normAllowed) || normAllowed.includes(normText);
-        });
-
-        if (!isKnownBullet && !candidateFacts) {
+        if (!groundedText.has(normalize(text))) {
             throw new AntiFabricationViolationError(
                 `R16 Anti-Fabrication Violation: Bullet could not be verified against candidate facts: "${text}"`,
                 { bullet: text }
@@ -213,51 +223,55 @@ export function validateGrounding(bullets = [], { candidateFacts = null } = {}) 
     return true;
 }
 
-/**
- * Formats a project entry in sb2nov LaTeX format with clickable link annotations.
- */
-function renderProjectTex(project, bullets) {
-    const safeTitle = project.title;
-    const safeTech = project.tech;
-    const safeDate = project.date;
-    const liveDemoUrl = project.liveDemoUrl;
-    const sourceUrl = project.sourceUrl;
+const TAILORED_LAYOUT = String.raw`
+\titleformat{\section}{\raggedright\large\bfseries}{}{0em}{}[\titlerule]
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\newcommand{\careerOpsDatedRow}[2]{%
+  {\renewcommand{\arraystretch}{0.92}%
+  \begin{tabularx}{\linewidth}[t]{@{}>{\raggedright\arraybackslash}X@{\hspace{1.2em}}r@{}}
+    #1 & {\small #2}
+  \end{tabularx}\par}%
+}
+\renewcommand{\resumeSubHeadingListStart}{%
+  \begin{itemize}[leftmargin=0.12in,label={},topsep=0pt,itemsep=3pt,parsep=0pt]}
+\renewcommand{\resumeSubheading}[4]{%
+  \item\careerOpsDatedRow{\textbf{#1}}{#2}%
+  \careerOpsDatedRow{{\small #3}}{#4}}
+\renewcommand{\resumeProjectHeading}[2]{\item\careerOpsDatedRow{#1}{#2}}
+\renewcommand{\resumeItemListStart}{%
+  \begin{itemize}[leftmargin=0.17in,topsep=2pt,itemsep=0pt,parsep=0pt,partopsep=0pt]%
+    \small\setlength{\baselineskip}{10.75pt}}
+\renewcommand{\resumeItem}[1]{\item #1}
+\renewcommand{\resumeItemListEnd}{\end{itemize}}
+`;
 
-    let linksTex = '';
-    if (liveDemoUrl && sourceUrl) {
-        linksTex = ` \\textbar{} {\\scriptsize\\href{${liveDemoUrl}}{\\textcolor{reslink}{\\underline{[Live Demo]}}} \\textbar{} \\href{${sourceUrl}}{\\textcolor{reslink}{\\underline{[Source Code]}}}}`;
-    }
+// Experience entries put the employer and designation on the same line.
+const EXPERIENCE_LAYOUT = String.raw`
+\renewcommand{\resumeSubheading}[4]{%
+  \item\careerOpsDatedRow{\textbf{#1 --- #3}EXPERIENCE_LOCATION}{#2}}
+`;
+
+/** Formats the project title, date, tools, and bullets on distinct rows. */
+function renderProjectTex(project, bullets) {
+    const { title, tech, date, liveDemoUrl, sourceUrl } = project;
+    const links = [[liveDemoUrl, 'Live Demo'], [sourceUrl, 'Source Code']]
+        .filter(([url]) => url)
+        .map(([url, label]) => `\\href{${url}}{\\textcolor{reslink}{\\underline{[${label}]}}}`);
+    const linksTex = links.length ? `\\quad {\\scriptsize ${links.join('\\enspace ')}}` : '';
+    const stack = (tech || '').split(',').map(tool => tool.trim()).filter(Boolean).join(' / ');
+    const stackRow = stack ? `\n      {\\small\\itshape ${stack}\\par}` : '';
 
     return `    \\resumeProjectHeading
-      {\\textbf{${safeTitle}}${linksTex} \\textbar{} \\emph{${safeTech}}}{${safeDate}}
+      {\\textbf{${title}}${linksTex}}{${date}}${stackRow}
       \\resumeItemListStart
 ${bullets.map(b => `        \\resumeItem{${b}}`).join('\n')}
       \\resumeItemListEnd`;
 }
 
-/**
- * Analyzes job requirements to intelligently prioritize verified skills and detect missing skill gaps.
- * Zero Fabrication ($R16): NEVER fabricates missing skills (e.g., Python).
- */
-export function analyzeJobRequirements(job) {
-    if (!job) {
-        return {
-            matchedSkills: [],
-            missingSkills: [],
-            claimsExcluded: [],
-            skillsByCategory: { ...VERIFIED_FACTS_CORPUS.skillsPool }
-        };
-    }
-
-    const title = (job.title || '').toLowerCase();
-    const desc = (job.description || '').toLowerCase();
-    const requirements = (job.requirements_raw || '').toLowerCase();
-    const fullText = `${title} ${desc} ${requirements}`;
-
-    // Skill aliases mapping to verified skills in skillsPool
-    const skillPatterns = [
+// Technical terms used to match the JD and rank verified project bullets.
+const skillPatterns = [
         { canonical: 'TypeScript', category: 'languages', regex: /\b(typescript|ts)\b/i },
-        { canonical: 'JavaScript', category: 'languages', regex: /\b(javascript|js|es6|ecmascript)\b/i },
+        { canonical: 'JavaScript', category: 'languages', regex: /\b(?:javascript|es6|ecmascript)\b|(?<![.-])\bjs\b/i },
         { canonical: 'Java', category: 'languages', regex: /\b(java)\b(?!\s*script)/i },
         { canonical: 'C++', category: 'languages', regex: /\b(c\+\+|cpp)\b/i },
         { canonical: 'SQL', category: 'languages', regex: /\b(sql)\b/i },
@@ -283,19 +297,25 @@ export function analyzeJobRequirements(job) {
         { canonical: 'Prisma ORM', category: 'databases', regex: /\b(prisma|prisma\s*orm)\b/i },
 
         { canonical: 'Docker', category: 'devops', regex: /\b(docker|containers?|containerization)\b/i },
-        { canonical: 'AWS EC2/S3', category: 'devops', regex: /\b(aws|amazon\s*web\s*services|ec2|s3)\b/i },
+        { canonical: 'AWS EC2/S3', category: 'devops', regex: /\b(?:aws(?!\s+sqs\b)|amazon\s*web\s*services|ec2|s3)\b/i },
         { canonical: 'Azure', category: 'devops', regex: /\b(azure)\b/i },
         { canonical: 'Git', category: 'devops', regex: /\b(git|github)\b/i },
         { canonical: 'GitHub Actions', category: 'devops', regex: /\b(github\s*actions|gh\s*actions)\b/i },
         { canonical: 'CI/CD', category: 'devops', regex: /\b(ci\/cd|ci|continuous\s*integration)\b/i },
-        { canonical: 'Vitest', category: 'devops', regex: /\b(vitest|jest|unit\s*tests?|testing)\b/i },
+        { canonical: 'Vitest', category: 'devops', regex: /\bvitest\b/i },
         { canonical: 'Postman', category: 'devops', regex: /\b(postman)\b/i }
-    ];
+];
 
+/**
+ * Prioritizes verified skills that match the job description and flags unsupported technologies.
+ */
+export function analyzeJobRequirements(job) {
+    const fullText = job ? [job.title, job.description, job.requirements_raw].filter(Boolean).join(' ') : '';
+    const verifiedSkills = new Set(Object.values(VERIFIED_FACTS_CORPUS.skillsPool).flat());
     const matchedSkills = [];
     const matchedSet = new Set();
     for (const item of skillPatterns) {
-        if (item.regex.test(fullText)) {
+        if (verifiedSkills.has(item.canonical) && item.regex.test(fullText)) {
             matchedSkills.push(item.canonical);
             matchedSet.add(item.canonical);
         }
@@ -309,6 +329,12 @@ export function analyzeJobRequirements(job) {
         { name: 'Ruby', regex: /\b(ruby|rails)\b/i },
         { name: 'PHP', regex: /\b(php|laravel)\b/i },
         { name: 'Kubernetes', regex: /\b(kubernetes|k8s)\b/i },
+        { name: 'Terraform', regex: /\bterraform\b/i },
+        { name: 'Kafka', regex: /\bkafka\b/i },
+        { name: 'RabbitMQ', regex: /\brabbitmq\b/i },
+        { name: 'AWS SQS', regex: /\b(?:aws|amazon)\s+sqs\b/i },
+        { name: 'DynamoDB', regex: /\bdynamodb\b/i },
+        { name: 'Elasticsearch', regex: /\belasticsearch\b/i },
         { name: 'GraphQL', regex: /\b(graphql)\b/i },
         { name: 'Angular', regex: /\b(angular)\b/i },
         { name: 'Vue', regex: /\b(vue|vue\.?js)\b/i },
@@ -318,7 +344,7 @@ export function analyzeJobRequirements(job) {
     const missingSkills = [];
     const claimsExcluded = [];
     for (const unv of unverifiedSkillPatterns) {
-        if (unv.regex.test(fullText)) {
+        if (!verifiedSkills.has(unv.name) && unv.regex.test(fullText)) {
             missingSkills.push(unv.name);
             claimsExcluded.push(unv.name);
         }
@@ -340,6 +366,13 @@ export function analyzeJobRequirements(job) {
     };
 }
 
+function projectEndMonth(date = '') {
+    if (/\b(?:present|current|ongoing)\s*$/i.test(date)) return Number.MAX_SAFE_INTEGER;
+    const end = date.match(/[a-z]{3,9}\s+\d{4}\s*$/i)?.[0];
+    const month = end ? Date.parse(end + ' UTC') : NaN;
+    return Number.isFinite(month) ? month : Number.MIN_SAFE_INTEGER;
+}
+
 /**
  * Formats the Technical Skills section preserving layout and height.
  */
@@ -352,15 +385,14 @@ export function renderTechnicalSkillsTex(skillsByCategory) {
     const devopsStr = (pool.devops || []).join(', ');
 
     return `\\section{Technical Skills}
-\\vspace{-7pt}
-\\begin{itemize}[leftmargin=0.15in, label={}]\\small{\\item{
-    \\textbf{Languages}{: ${languagesStr}} \\\\
-    \\textbf{Backend}{: ${backendStr}} \\\\
-    \\textbf{Frontend}{: ${frontendStr}} \\\\
-    \\textbf{Databases}{: ${databasesStr}} \\\\
-    \\textbf{DevOps \\& QA}{: ${devopsStr}}
-}}
-\\end{itemize}`;
+{\\small\\renewcommand{\\arraystretch}{0.95}
+\\begin{tabularx}{\\linewidth}{@{}>{\\bfseries}p{1.12in}@{\\hspace{0.15in}}X@{}}
+    Languages: & ${languagesStr} \\\\
+    Backend: & ${backendStr} \\\\
+    Frontend: & ${frontendStr} \\\\
+    Databases: & ${databasesStr} \\\\
+    DevOps \\& QA: & ${devopsStr}
+\\end{tabularx}\\par}`;
 }
 
 /**
@@ -477,7 +509,10 @@ export function buildTailoredResumeTex(options = {}) {
         variantLabel = RESUME_VARIANTS.GENERAL,
         job = null,
         customBullets = null,
-        templatePath = FROZEN_TEX_TEMPLATE
+        candidateFacts = null,
+        evidenceRecords = null,
+        templatePath = FROZEN_TEX_TEMPLATE,
+        resumePreferences = loadCandidateProfiles().find(profile => profile.resume)?.resume || {}
     } = options;
 
     if (!templatePath || !existsSync(templatePath)) {
@@ -487,32 +522,44 @@ export function buildTailoredResumeTex(options = {}) {
 
     // If custom bullets are injected, enforce strict anti-fabrication validation immediately
     if (customBullets && Array.isArray(customBullets)) {
-        validateGrounding(customBullets);
+        validateGrounding(customBullets, { candidateFacts, evidenceRecords });
     }
 
     // Determine target archetype from variantLabel or job description
-    let target = (variantLabel && variantLabel !== RESUME_VARIANTS.GENERAL)
+    const target = (variantLabel && variantLabel !== RESUME_VARIANTS.GENERAL)
         ? variantLabel.toLowerCase()
         : (job ? determineVariant(job).toLowerCase() : (variantLabel || RESUME_VARIANTS.GENERAL).toLowerCase());
-    let desc = '';
-    if (job) {
-        desc = `${job.title || ''} ${job.description || ''}`.toLowerCase();
+    const skillsAnalysis = analyzeJobRequirements(job);
+    const relevantTerms = skillPatterns.filter(({ canonical }) => skillsAnalysis.matchedSkills.includes(canonical));
+    const bulletRelevance = bullet => relevantTerms.filter(({ regex }) => regex.test(bullet)).length;
+    // Select by role, then display the selected projects newest first.
+    const selectedProjects = selectProjectsForJob(job, VERIFIED_FACTS_CORPUS.projects, target)
+        .sort((a, b) => projectEndMonth(b.project.date) - projectEndMonth(a.project.date));
+    for (const selected of selectedProjects) {
+        selected.bullets.sort((a, b) => bulletRelevance(b) - bulletRelevance(a));
     }
-
-    // Dynamically select projects based on JD relevance and layout space (Part E)
-    const selectedProjects = selectProjectsForJob(job, VERIFIED_FACTS_CORPUS.projects, target);
 
     // 1-Page budget enforcement check: exactly 3 projects, each with exactly 3 bullets
     const totalBullets = selectedProjects.reduce((acc, p) => acc + p.bullets.length, 0);
     const onePageBudgetPassed = (selectedProjects.length === 3 && totalBullets === 9);
 
-    // Analyze job requirements for verified skills tailoring & missing skills gap detection
-    const skillsAnalysis = analyzeJobRequirements(job);
-
     // Render projects block
     const projectsBlockTex = selectedProjects.map(p => renderProjectTex(p.project, p.bullets)).join('\n\n');
 
-    let tailoredTex = templateContent;
+    let tailoredTex = templateContent.replace('\\begin{document}', `\\begin{document}\n${TAILORED_LAYOUT}`);
+    tailoredTex = tailoredTex.replace(/(\\section\{Professional Summary\}\s*)\\vspace\{-4pt\}/, '$1');
+    const summary = profileValue(resumePreferences.summary_by_job?.[job?.id]);
+    if (typeof summary === 'string' && summary.trim()) {
+        const summarySection = /(\\section\{Professional Summary\})[\s\S]*?(?=\\section\{|\\end\{document\})/;
+        tailoredTex = tailoredTex.replace(summarySection, (_, heading) =>
+            `${heading}\n\\small{${escapeTex(summary.trim())}}\n\n`
+        );
+    }
+    const experienceSection = /(\\section\{(?:Professional\s+|Work\s+)?Experience\})([\s\S]*?)(?=\\section\{|\\end\{document\})/;
+    const experienceLocation = resumePreferences.show_experience_location === false ? '' : String.raw`\quad {\small\itshape #4}`;
+    tailoredTex = tailoredTex.replace(experienceSection, (_, heading, body) =>
+        `${heading}\n\\begingroup\n${EXPERIENCE_LAYOUT.replace('EXPERIENCE_LOCATION', experienceLocation)}${body}\\endgroup\n`
+    );
 
     // Technical skills replacement preserving layout and 5-line height
     const skillsSectionRegex = /\\section\{Technical\s*Skills\}[\s\S]*?\\end\{itemize\}/;
@@ -535,8 +582,8 @@ export function buildTailoredResumeTex(options = {}) {
     // Dynamic candidate identity substitution for verified runtime facts
     const runtime = resolveRuntimeCandidateIdentity();
     if (runtime.name) {
-        tailoredTex = tailoredTex.replace(/\{\\Huge\\scshape\s*[^}]+?\}/g, `{\\Huge\\scshape ${escapeTex(runtime.name)}}`);
-        tailoredTex = tailoredTex.replace(/\\textbf\{\\Huge\s*\\scshape\s*[^}]+?\}/g, `\\textbf{\\Huge \\scshape ${escapeTex(runtime.name)}}`);
+        tailoredTex = tailoredTex.replace(/\{\\Huge\\scshape\s*[^}]+?\}/g, `{\\Huge\\bfseries ${escapeTex(runtime.name)}}`);
+        tailoredTex = tailoredTex.replace(/\\textbf\{\\Huge\s*\\scshape\s*[^}]+?\}/g, `\\textbf{\\Huge ${escapeTex(runtime.name)}}`);
         tailoredTex = tailoredTex.replace(/\{\{NAME\}\}/g, escapeTex(runtime.name));
     }
     if (runtime.email) {
@@ -547,6 +594,10 @@ export function buildTailoredResumeTex(options = {}) {
     if (runtime.phone) {
         tailoredTex = tailoredTex.replace(/(?:\+91[- ]?)?[6-9]\d{9}/g, escapeTex(runtime.phone));
         tailoredTex = tailoredTex.replace(/\{\{CONTACT_LINE\}\}/g, escapeTex(runtime.phone));
+    }
+    if (runtime.linkedin) {
+        tailoredTex = tailoredTex.replace(/(\\href\{)https?:\/\/(?:www\.)?linkedin\.com\/in\/[^}]+(?=\})/gi, (_, open) => open + runtime.linkedin);
+        tailoredTex = tailoredTex.replace(/\{\{LINKEDIN_URL\}\}/g, runtime.linkedin);
     }
 
     return {
@@ -570,8 +621,35 @@ export function getResumeDestinationPath(job, { outputBaseDir = resolve(__dirnam
         .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'general';
     const jobSlug = (job?.id || 'default')
         .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
-    const rawRole = job?.title || 'Software Engineer';
-    const roleSanitized = rawRole.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'Software_Engineer';
+    const normalizePlace = value => value.trim().toLowerCase().replace(/\bbangalore\b/g, 'bengaluru');
+    const locations = new Set((job?.location || '').split(/[,;|/]/).map(normalizePlace).filter(Boolean));
+    const stripLocation = (suffix, qualifier) => {
+        const parts = qualifier.split(/[,;|/]/).map(normalizePlace);
+        const isWorkArrangement = /^(?:remote|hybrid|on[- ]?site|in[- ]person|worldwide)$/i.test(qualifier.trim());
+        return isWorkArrangement || parts.some(part => locations.has(part)) ? '' : suffix;
+    };
+    const designation = (job?.title || 'Software Engineer')
+        .replace(/\s*\(([^()]*)\)\s*$/, stripLocation)
+        .replace(/\s+[-–—|]\s+([^–—|]+)$/, stripLocation)
+        .replace(/\b(engineer|developer|designer|analyst|scientist|manager|architect|specialist|consultant|sde)\s+(?:I{1,3}|IV|V|[1-9])(?=\s*(?:$|[,(/–—-]))/gi, '$1');
+    const cleanedDesignation = designation
+        .replace(/\[([^\]]+)\]/g, (_, inner) => inner.split(/[,;|/]/).map(s => s.trim()).filter(s =>
+            s && !/^(?:remote|hybrid|on[- ]?site|in[- ]?person|worldwide|india|bengaluru|bangalore|full[- ]?time|part[- ]?time|intern|internship|contract)$/i.test(s)
+        ).join(' '))
+        .replace(/\b(?:on[- ]?site|remote|hybrid|full[- ]?time|fulltime|part[- ]?time|parttime|intern(?:ship)?|contract|trainee)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    let finalRole = cleanedDesignation;
+    if (/\b(?:full[- ]?stack|fullstack)\b/i.test(cleanedDesignation)) {
+        finalRole = 'Full Stack Engineer';
+    } else if (/\b(?:back[- ]?end|backend)\b/i.test(cleanedDesignation) && /\b(?:software|engineer|developer|sde)\b/i.test(cleanedDesignation)) {
+        finalRole = 'Backend Engineer';
+    } else if (/\b(?:front[- ]?end|frontend)\b/i.test(cleanedDesignation) && /\b(?:software|engineer|developer|sde)\b/i.test(cleanedDesignation)) {
+        finalRole = 'Frontend Engineer';
+    } else if (/\bsoftware\s+engineering\b/i.test(cleanedDesignation)) {
+        finalRole = cleanedDesignation.replace(/\bsoftware\s+engineering\b/gi, 'Software Engineer');
+    }
+    const roleSanitized = finalRole.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'Software_Engineer';
     const dir = resolve(outputBaseDir, companySlug, jobSlug);
     const filename = `${candidatePrefix}_${roleSanitized}.pdf`;
     return { dir, filename, fullPath: join(dir, filename), roleSanitized, companySlug, jobSlug };
@@ -585,7 +663,8 @@ export async function generateLatexResume(options = {}) {
     const {
         variantLabel = RESUME_VARIANTS.GENERAL,
         job = null,
-        dryRun = false
+        dryRun = false,
+        forceCompile = false
     } = options;
 
     let targetDir;
@@ -602,11 +681,59 @@ export async function generateLatexResume(options = {}) {
         targetBaseName = options.filename ? options.filename.replace(/\.(tex|pdf)$/, '') : `${candidateSlug}-${variantLabel}`;
     }
 
+    const tailoring = buildTailoredResumeTex({ variantLabel, job });
+    const { tex, variantLabel: targetVariant, projectOrder, onePageBudgetPassed, skillsAnalysis, selectedBullets } = tailoring;
+    const sha256 = input => createHash('sha256').update(input).digest('hex');
+    const cacheKey = sha256(JSON.stringify([
+        targetVariant, projectOrder, sha256(readFileSync(FROZEN_TEX_TEMPLATE)),
+        sha256(JSON.stringify(VERIFIED_FACTS_CORPUS)), sha256(tex)
+    ]));
+    const jobId = job?.id ?? null;
+    const attachmentFilename = targetBaseName + '.pdf';
+    const runtime = resolveRuntimeCandidateIdentity();
+    const expectedContent = {
+        name: runtime.name || VERIFIED_FACTS_CORPUS.name,
+        email: runtime.email || null,
+        projects: projectOrder.map(p => (p.split(/[—–\-(]/)[0] || p).trim()),
+        linkedin: runtime.linkedin && tex.includes('\\href{' + runtime.linkedin + '}') ? runtime.linkedin : null
+    };
+
+    if (!dryRun && !forceCompile) {
+        const candidates = getResumeCacheCandidates(targetVariant, cacheKey);
+        candidates.sort((a, b) => Number(b.job_id === jobId) - Number(a.job_id === jobId));
+        for (const version of candidates) {
+            let validationResult;
+            try {
+                if (version.page_count !== 1 || readFileSync(version.html_path, 'utf8') !== tex) continue;
+                verifyResumeIntegrity(version, version.file_path);
+                validationResult = validateCompiledPdf(version.file_path, expectedContent);
+                if (!validationResult.valid || validationResult.pageCount !== 1) continue;
+            } catch {
+                continue;
+            }
+            const facts = JSON.parse(version.tailoring_facts_json);
+            const resumeVersionId = version.job_id === jobId && facts.attachment_filename === attachmentFilename
+                ? version.id
+                : insertResumeVersion({
+                    ...version, id: undefined, created_at: undefined, job_id: jobId,
+                    tailoring_facts_json: { ...facts, attachment_filename: attachmentFilename }
+                });
+            return {
+                compiled: true, reusedExisting: true, resumeVersionId, jobId, variantLabel: targetVariant,
+                pdfPath: version.file_path, texPath: version.html_path, pageCount: 1, validTex: true,
+                engine: facts.engine || null, projectOrder, onePageBudgetPassed, skillsAnalysis,
+                selectedBullets, validationResult, dryRun
+            };
+        }
+    }
+
     mkdirSync(targetDir, { recursive: true });
+    if (!dryRun) {
+        targetDir = mkdtempSync(join(targetDir, 'version-'));
+    }
     const texPath = join(targetDir, `${targetBaseName}.tex`);
     const pdfPath = join(targetDir, `${targetBaseName}.pdf`);
 
-    const { tex, variantLabel: targetVariant, projectOrder, onePageBudgetPassed, skillsAnalysis, selectedBullets } = buildTailoredResumeTex({ variantLabel, job });
     writeFileSync(texPath, tex, 'utf8');
 
     // Detect available compiler engine (tectonic, pdflatex, xelatex)
@@ -663,23 +790,13 @@ export async function generateLatexResume(options = {}) {
         }
 
         // Validate compiled PDF
-        const runtime = resolveRuntimeCandidateIdentity();
-        const expectedProjects = (projectOrder || []).map(p => (p.split(/[—–\-(]/)[0] || p).trim());
         let validationResult = null;
         try {
-            validationResult = validateCompiledPdf(pdfPath, {
-                name: runtime.name || VERIFIED_FACTS_CORPUS.name,
-                email: runtime.email || null,
-                projects: expectedProjects
-            });
+            validationResult = validateCompiledPdf(pdfPath, expectedContent);
         } catch (valErr) {
             try {
                 const buf = readFileSync(pdfPath);
-                validationResult = validatePdf(buf, {
-                    name: runtime.name || VERIFIED_FACTS_CORPUS.name,
-                    email: runtime.email || null,
-                    projects: expectedProjects
-                });
+                validationResult = validatePdf(buf, expectedContent);
             } catch { }
         }
 
@@ -697,6 +814,9 @@ export async function generateLatexResume(options = {}) {
                     tailored: true,
                     tailoring_facts_json: {
                         pdf_sha256: calculatePdfHash(pdfPath),
+                        cache_key: cacheKey,
+                        attachment_filename: attachmentFilename,
+                        engine,
                         projectOrder,
                         matchedSkills: skillsAnalysis?.matchedSkills || [],
                         missingSkills: skillsAnalysis?.missingSkills || [],
@@ -728,6 +848,7 @@ export async function generateLatexResume(options = {}) {
             projectOrder,
             onePageBudgetPassed,
             skillsAnalysis,
+            selectedBullets,
             validationResult,
             dryRun
         };

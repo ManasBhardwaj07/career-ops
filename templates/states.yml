@@ -13,6 +13,12 @@ states:
     description: Offer evaluated with report, pending decision
     dashboard_group: evaluated
 
+  - id: ready_for_review
+    label: Ready for Review
+    aliases: [ready_for_review]
+    description: Application staged for human review
+    dashboard_group: ready_for_review
+
   - id: applied
     label: Applied
     aliases: [aplicado, enviada, aplicada, sent]

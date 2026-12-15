@@ -609,7 +609,8 @@ export async function fetchJobsFromValidatedAts(ats, companyId, companyName, {
     timeoutMs = 10000,
     dryRun = false,
     upsert = false,
-    existingScanId = null
+    existingScanId = null,
+    onJobUpsert = null
 } = {}) {
     if (!ats || !ats.atsType || !ats.boardIdentifier) {
         return [];
@@ -662,22 +663,7 @@ export async function fetchJobsFromValidatedAts(ats, companyId, companyName, {
                 return [];
         }
 
-        if (Array.isArray(res)) {
-            if (atsScanId) {
-                const completedAt = new Date().toISOString();
-                updateCompany(companyId, { last_scanned_at: completedAt });
-                updateSourceScan(atsScanId, {
-                    completed_at: completedAt,
-                    total_jobs: res.length,
-                    fetched_count: res.length,
-                    normalized_count: res.length,
-                    is_complete: true
-                });
-            }
-            return res;
-        }
-
-        const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
+        const jobs = Array.isArray(res) ? res : (Array.isArray(res?.jobs) ? res.jobs : []);
         if (res?.error && jobs.length === 0) {
             throw new Error(res.error);
         }
@@ -690,6 +676,7 @@ export async function fetchJobsFromValidatedAts(ats, companyId, companyName, {
         if (upsert && !dryRun) {
             for (const job of jobs) {
                 const up = upsertJobPosting(job);
+                onJobUpsert?.(job.id, up);
                 if (up.status === 'inserted') inserted++;
                 else if (up.status === 'updated') updated++;
                 else unchanged++;
@@ -783,7 +770,8 @@ export async function fetchYcStartupJobs({
     createMissingCompanies = true,
     fetcher = null,
     fetchFn = null,
-    timeoutMs = 10000
+    timeoutMs = 10000,
+    onJobUpsert = null
 } = {}) {
     let scanId = null;
     if (!dryRun) {
@@ -1008,7 +996,7 @@ export async function fetchYcStartupJobs({
                         careerDiscovery.ats,
                         resolution.companyId,
                         resolution.company?.name || profile.name,
-                        { fetchFn: fetchFn || fetch, timeoutMs, dryRun, upsert: !dryRun, existingScanId: claimedScanId }
+                        { fetchFn: fetchFn || fetch, timeoutMs, dryRun, upsert: !dryRun, existingScanId: claimedScanId, onJobUpsert }
                     );
                     summary.atsBoardsValidated++;
                     summary.jobsFetchedFromAts += atsJobs.length;

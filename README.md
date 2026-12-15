@@ -283,6 +283,14 @@ This edition of Career-Ops is engineered by **[Manas Bhardwaj](https://github.co
 - **Authoritative LaTeX Resume Tailoring Engine**: Real-time bullet and project tailoring compiled via Tectonic XeTeX engine within strict 1-page constraints.
 - **Transactional SQLite Database Ledger**: WAL journal mode, background worker leases, quota enforcement, and atomic state synchronization.
 
+Use `node scan-sqlite.mjs` for canonical SQLite discovery and `node scan-sqlite.mjs --dry-run` to preview a scan. `scan.mjs` serves the legacy Markdown inbox workflow.
+
+Use `node scan-sqlite.mjs --ats-only` (also `--fast`) to refresh configured employer ATS boards with up to four concurrent requests.
+
+Use `node application/cli.mjs run --job <id>` for supervised staging with inline answers in the same browser tab. Add `--reusable` to opt in to saving eligible answers, or `--force-compile` to rebuild the résumé for this run. Use `node application/cli.mjs worker batch --limit 5` to stage queued jobs in a shared browser.
+
+Preview retention with `node scripts/cleanup-artifacts.mjs --dry-run --days 7`. Use `--apply` to remove eligible files, or opt in after a worker batch with `--cleanup`. Confirmation screenshots and artifacts referenced by SQLite are preserved.
+
 ### Original Foundation & Concept
 - **Original Concept & CLI Framework**: [Santiago Valdarrama](https://santifer.io) ([santifer/career-ops](https://github.com/santifer/career-ops)).
 - Upstream Case Study: [santifer.io/career-ops-system](https://santifer.io/career-ops-system).

@@ -7,7 +7,7 @@
  */
 
 import { writeFileSync, mkdirSync } from 'fs';
-import { resolve, join, dirname } from 'path';
+import { resolve, join, dirname, basename } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -39,6 +39,12 @@ export function buildReviewPacket({
     const unansweredFields = mappedFields.filter(m => m.status !== 'mapped');
 
     const timestamp = new Date().toISOString();
+    let uploadFilename;
+    try {
+        const facts = JSON.parse(resumeVersion?.tailoring_facts_json || '{}');
+        const filename = facts.attachment_filename;
+        if (resumeVersion?.file_path && filename && filename !== basename(resumeVersion.file_path)) uploadFilename = filename;
+    } catch {}
 
     const safeCandidate = {
         name: candidateName || '[NOT CONFIGURED]',
@@ -68,6 +74,7 @@ export function buildReviewPacket({
             versionId: resumeVersion?.id,
             variant: resumeVersion?.variant_label,
             filePath: resumeVersion?.file_path,
+            ...(uploadFilename ? { uploadFilename } : {}),
             pageCount: resumeVersion?.page_count || 1,
             atsParseScore: resumeVersion?.ats_parse_score || 1.0
         },
@@ -99,6 +106,7 @@ export function buildReviewPacket({
         `**Submission Policy:** \`${submissionPolicy}\` | **Authorization:** ${authorization ? `APPROVED (\`${authorization.id}\`)` : 'PENDING USER APPROVAL'}`,
         '',
         '## 1. Resume Document Attachment',
+        ...(uploadFilename ? ['- **Filename on the application form:** ' + uploadFilename] : []),
         `- **Version ID:** \`${packetData.resume.versionId || 'N/A'}\``,
         `- **Variant:** \`${packetData.resume.variant || 'default'}\``,
         `- **Page Count:** ${packetData.resume.pageCount} page(s)`,

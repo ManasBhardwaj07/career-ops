@@ -7,6 +7,7 @@
  *   - Enforces mandatory human confirmation for legal attestations, work auth, and sponsorship
  */
 
+import { isVerifiedFact, loadCandidateProfiles, profileValue } from '../../config/candidate-profile.mjs';
 import { FIELD_CLASSIFICATIONS } from '../detection/classify-fields.mjs';
 import {
     CANONICAL_INTENTS,
@@ -19,19 +20,55 @@ import {
     logApplicationEvent
 } from '../../db/repo.mjs';
 
+const FOREIGN_COUNTRY_REGEX = /\b(?:us|u\.s\.|usa|united states|uk|united kingdom|england|canada|eu|europe|european union|france|french|germany|german|spain|italy|netherlands|ireland|sweden|switzerland|poland|singapore|australia|new zealand|japan|uae|dubai|brazil|mexico)\b/i;
+const FOREIGN_CURRENCY_REGEX = /\b(?:eur|euro|euros|usd|gbp|cad|aud|sgd|aed|chf|jpy|pln|sek|brl)\b|[€$£¥]/i;
+const INDIAN_CURRENCY_REGEX = /\b(?:inr|lpa|lakhs?|crores?|rupees?)\b|₹/i;
+
+function normalizeQuestionSignature(text = '') {
+    const stopWords = new Set([
+        'what', 'is', 'are', 'your', 'you', 'do', 'does', 'have', 'has', 'how', 'many',
+        'much', 'please', 'specify', 'enter', 'provide', 'tell', 'us', 'about', 'the',
+        'a', 'an', 'in', 'of', 'with', 'for', 'to', 'on', 'at', 'this', 'that'
+    ]);
+    const tokens = String(text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(t => t.length > 0 && !stopWords.has(t));
+    if (tokens.length === 0) return '';
+    return Array.from(new Set(tokens)).sort().join(' ');
+}
+
 const CLASSIFICATION_TO_INTENT = {
     [FIELD_CLASSIFICATIONS.COVER_LETTER]: CANONICAL_INTENTS.COVER_LETTER,
     [FIELD_CLASSIFICATIONS.NOTICE_PERIOD]: CANONICAL_INTENTS.NOTICE_PERIOD,
     [FIELD_CLASSIFICATIONS.WORK_AUTHORIZATION]: CANONICAL_INTENTS.WORK_AUTH,
+    [FIELD_CLASSIFICATIONS.RELOCATION]: CANONICAL_INTENTS.RELOCATE,
+    [FIELD_CLASSIFICATIONS.CURRENT_CTC]: CANONICAL_INTENTS.CURRENT_CTC,
+    [FIELD_CLASSIFICATIONS.EXPECTED_CTC]: CANONICAL_INTENTS.EXPECTED_CTC,
     [FIELD_CLASSIFICATIONS.SALARY]: CANONICAL_INTENTS.EXPECTED_CTC,
     [FIELD_CLASSIFICATIONS.TOTAL_EXPERIENCE]: CANONICAL_INTENTS.TOTAL_EXPERIENCE
 };
 
 export function detectIntentFromField(field = {}) {
+    const txt = `${field.name || ''} ${field.id || ''} ${field.label || ''}`.toLowerCase();
+    // Check explicit current vs expected CTC before generic classification mapping
+    if (/\b(?:current|present|last\s*drawn|existing)\s*(?:ctc|salary|compensation|pay)\b/i.test(txt)) {
+        return CANONICAL_INTENTS.CURRENT_CTC;
+    }
+    if (/\b(?:expected|desired|target)\s*(?:ctc|salary|compensation|pay)\b/i.test(txt)) {
+        return CANONICAL_INTENTS.EXPECTED_CTC;
+    }
+    // Date fields asking for earliest start / last working day map to availability_date, not text notice_period
+    if (field.type === 'date' || txt.includes('last working day')) {
+        if (txt.includes('start') || txt.includes('join') || txt.includes('availab')) {
+            return CANONICAL_INTENTS.AVAILABILITY_DATE;
+        }
+        return null;
+    }
     if (CLASSIFICATION_TO_INTENT[field.classification]) {
         return CLASSIFICATION_TO_INTENT[field.classification];
     }
-    const txt = `${field.name || ''} ${field.id || ''} ${field.label || ''}`.toLowerCase();
     if (txt.includes('about yourself') || txt.includes('bio') || txt.includes('introduce yourself')) return CANONICAL_INTENTS.TELL_ME_ABOUT_YOURSELF;
     if (txt.includes('cover letter')) return CANONICAL_INTENTS.COVER_LETTER;
     if (txt.includes('message to hiring') || txt.includes('note to hiring') || txt.includes('additional info')) return CANONICAL_INTENTS.MESSAGE_TO_HIRING_TEAM;
@@ -40,10 +77,11 @@ export function detectIntentFromField(field = {}) {
     if (txt.includes('best work') || txt.includes('proudest') || txt.includes('favorite project')) return CANONICAL_INTENTS.BEST_WORK;
     if (txt.includes('notice period') || txt.includes('how soon can you start')) return CANONICAL_INTENTS.NOTICE_PERIOD;
     if (txt.includes('expected ctc') || txt.includes('expected salary') || txt.includes('compensation expectations')) return CANONICAL_INTENTS.EXPECTED_CTC;
-    if (txt.includes('current ctc') || txt.includes('current salary')) return CANONICAL_INTENTS.CURRENT_CTC;
+    if (txt.includes('current ctc') || txt.includes('current salary') || txt.includes('last drawn')) return CANONICAL_INTENTS.CURRENT_CTC;
     if (txt.includes('relocat')) return CANONICAL_INTENTS.RELOCATE;
     if (txt.includes('work auth') || txt.includes('legally authorized')) return CANONICAL_INTENTS.WORK_AUTH;
-    if (txt.includes('total experience') || txt.includes('years of experience')) return CANONICAL_INTENTS.TOTAL_EXPERIENCE;
+    const isToolExp = /\bexperience\s+(?:with|in|using)\s+(?!software|full[- ]?stack|backend|frontend|web|engineering|development|similar)\w+/i.test(txt);
+    if (!isToolExp && (txt.includes('total experience') || txt.includes('years of experience'))) return CANONICAL_INTENTS.TOTAL_EXPERIENCE;
     if (txt.includes('portfolio') || txt.includes('github') || txt.includes('personal link')) return CANONICAL_INTENTS.PORTFOLIO_LINKS;
     return null;
 }
@@ -69,12 +107,24 @@ export function buildCandidateFactProfile(candidateFacts = []) {
         degree: null,
         gradYear: null,
         gradDate: null,
-        cgpa: null
+        cgpa: null,
+        totalExperienceMonths: null,
+        totalExperienceYears: null,
+        noticePeriodDays: null,
+        expectedCtcLpa: null,
+        expectedCtcInr: null,
+        currentCtcLpa: null,
+        currentCtcInr: null,
+        workAuthIndia: null,
+        requiresSponsorshipIndia: null,
+        openToRelocation: null,
+        preferredLocations: [],
+        hyderabadRelocationConfirmed: null
     };
 
     // Populate strictly from verified SQLite candidate_facts
     for (const f of candidateFacts) {
-        if (!f.value) continue;
+        if (!isVerifiedFact(f) || f.value === null || f.value === undefined || f.value === '') continue;
         if (f.identifier === 'contact-email' || f.identifier === 'email') profile.email = f.value;
         if (f.identifier === 'contact-phone' || f.identifier === 'phone') profile.phone = f.value;
         if (f.identifier === 'contact-location' || f.identifier === 'location') profile.location = f.value;
@@ -90,10 +140,120 @@ export function buildCandidateFactProfile(candidateFacts = []) {
         }
         if (f.identifier === 'first_name') profile.firstName = f.value;
         if (f.identifier === 'last_name') profile.lastName = f.value;
-        if (f.identifier === 'degree-btech-cse' || f.identifier === 'degree') profile.degree = f.value;
-        if (f.identifier === 'school' || f.identifier === 'college_name') profile.school = f.value;
+        if (f.identifier === 'degree-btech-cse' || f.identifier === 'degree' || f.identifier === 'college_degree') profile.degree = f.value;
+        if (f.identifier === 'school' || f.identifier === 'college_name' || f.identifier === 'university') profile.school = f.value;
         if (f.identifier === 'cgpa' || f.identifier === 'college_cgpa') profile.cgpa = String(f.value);
         if (f.identifier === 'grad_year' || f.identifier === 'college_graduation_year') profile.gradYear = String(f.value);
+        if (f.identifier === 'total_experience_months' || f.identifier === 'total_months') profile.totalExperienceMonths = Number(f.value);
+        if (f.identifier === 'total_experience_years' || f.identifier === 'total_years') profile.totalExperienceYears = Number(f.value);
+        if (f.identifier === 'notice_period_days') profile.noticePeriodDays = Number(f.value);
+        if (f.identifier === 'expected_ctc_lpa') profile.expectedCtcLpa = Number(f.value);
+        if (f.identifier === 'expected_ctc_exact_inr') profile.expectedCtcInr = Number(f.value);
+        if (f.identifier === 'current_ctc_lpa') profile.currentCtcLpa = Number(f.value);
+        if (f.identifier === 'current_ctc_exact_inr') profile.currentCtcInr = Number(f.value);
+        if (f.identifier === 'work_authorization_india') profile.workAuthIndia = Boolean(f.value === true || f.value === 'true' || f.value === 1 || f.value === '1');
+        if (f.identifier === 'requires_sponsorship_india') profile.requiresSponsorshipIndia = Boolean(f.value === true || f.value === 'true' || f.value === 1 || f.value === '1');
+        if (f.identifier === 'open_to_relocation') profile.openToRelocation = Boolean(f.value === true || f.value === 'true' || f.value === 1 || f.value === '1');
+    }
+
+    // Earlier profiles take precedence per field. Missing or unverified entries fall through.
+    for (const local of loadCandidateProfiles()) {
+        const identity = local.identity || local.candidate || {};
+        profile.fullName ||= profileValue(identity.full_name);
+        profile.firstName ||= profileValue(identity.first_name);
+        profile.lastName ||= profileValue(identity.last_name);
+        profile.email ||= profileValue(identity.email);
+        profile.phone ||= profileValue(identity.phone);
+
+        const country = profileValue(identity.current_country) || profileValue(identity.address?.country);
+        profile.country ||= country;
+        if (!profile.location) {
+            const city = profileValue(identity.current_city) || profileValue(identity.address?.city);
+            const state = profileValue(identity.current_state) || profileValue(identity.address?.region);
+            profile.location = [city, state, country].filter(Boolean).join(', ') || null;
+        }
+        if (profile.workAuthIndia === null) {
+            const wa = profileValue(identity.work_authorization_india);
+            if (typeof wa === 'boolean') profile.workAuthIndia = wa;
+        }
+
+        const links = local.links || local.candidate?.links || {};
+        profile.linkedin ||= profileValue(links.linkedin) || profileValue(links.linkedin_url);
+        profile.github ||= profileValue(links.github) || profileValue(links.github_url);
+        profile.portfolio ||= profileValue(links.portfolio) || profileValue(links.portfolio_url);
+
+        const edu = local.education || {};
+        profile.school ||= profileValue(edu.college_name) || profileValue(edu.university) || profileValue(edu.school);
+        if (!profile.degree) {
+            const deg = profileValue(edu.college_degree);
+            const major = profileValue(edu.college_major);
+            profile.degree = deg && major ? `${deg} in ${major}` : (deg || null);
+        }
+        const gradYr = profileValue(edu.college_graduation_year);
+        if (!profile.gradYear && gradYr !== null && gradYr !== undefined) profile.gradYear = String(gradYr);
+        if (!profile.gradDate && gradYr) {
+            const gradMo = profileValue(edu.college_graduation_month);
+            profile.gradDate = gradMo ? `${gradMo} ${gradYr}` : String(gradYr);
+        }
+        const cgpaVal = profileValue(edu.college_cgpa);
+        if (!profile.cgpa && cgpaVal !== null && cgpaVal !== undefined) profile.cgpa = String(cgpaVal);
+
+        const exp = local.experience || {};
+        if (profile.totalExperienceMonths === null) {
+            const m = profileValue(exp.total_experience_months);
+            if (typeof m === 'number' && Number.isFinite(m)) profile.totalExperienceMonths = m;
+        }
+        if (profile.totalExperienceYears === null) {
+            const y = profileValue(exp.total_experience_years);
+            if (typeof y === 'number' && Number.isFinite(y)) profile.totalExperienceYears = y;
+        }
+
+        const comp = local.compensation || {};
+        const sens = local.sensitive || {};
+        if (profile.expectedCtcLpa === null) {
+            const v = profileValue(comp.expected_ctc_lpa);
+            if (typeof v === 'number' && Number.isFinite(v)) profile.expectedCtcLpa = v;
+        }
+        if (profile.expectedCtcInr === null) {
+            const v = profileValue(sens.expected_ctc_exact_inr);
+            if (typeof v === 'number' && Number.isFinite(v)) profile.expectedCtcInr = v;
+        }
+        if (profile.currentCtcLpa === null) {
+            const v = profileValue(comp.current_ctc_lpa);
+            if (typeof v === 'number' && Number.isFinite(v)) profile.currentCtcLpa = v;
+        }
+        if (profile.currentCtcInr === null) {
+            const v = profileValue(sens.current_ctc_exact_inr);
+            if (typeof v === 'number' && Number.isFinite(v)) profile.currentCtcInr = v;
+        }
+        if (profile.noticePeriodDays === null) {
+            const n = profileValue(comp.notice_period_days);
+            if (typeof n === 'number' && Number.isFinite(n)) profile.noticePeriodDays = n;
+        }
+        if (profile.requiresSponsorshipIndia === null) {
+            const sp = profileValue(sens.requires_sponsorship_india);
+            if (typeof sp === 'boolean') profile.requiresSponsorshipIndia = sp;
+        }
+
+        const prefs = local.preferences || {};
+        if (profile.openToRelocation === null) {
+            const rel = profileValue(prefs.open_to_relocation);
+            if (typeof rel === 'boolean') profile.openToRelocation = rel;
+        }
+        if (profile.preferredLocations.length === 0) {
+            const locs = profileValue(prefs.preferred_locations);
+            if (Array.isArray(locs)) profile.preferredLocations = locs.map(String);
+        }
+        if (profile.hyderabadRelocationConfirmed === null) {
+            const hyd = profileValue(prefs.hyderabad_relocation_confirmed);
+            if (typeof hyd === 'boolean') profile.hyderabadRelocationConfirmed = hyd;
+        }
+    }
+
+    if (profile.fullName && (!profile.firstName || !profile.lastName)) {
+        const [first, ...last] = profile.fullName.trim().split(/\s+/);
+        profile.firstName ||= first;
+        profile.lastName ||= last.join(' ');
     }
 
     return profile;
@@ -164,6 +324,58 @@ export function validateSemanticCompatibility(field, mappedValue, source) {
         };
     }
 
+    // 5. Date fields require strict YYYY-MM-DD format
+    if ((field.type || '').toLowerCase() === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(strVal)) {
+        return {
+            valid: false,
+            reason: `Semantic mismatch: date field "${field.label || field.name}" requires YYYY-MM-DD format, got "${strVal}".`
+        };
+    }
+
+    // 6. Number fields require numeric values
+    if ((field.type || '').toLowerCase() === 'number' && !/^\d+(?:\.\d+)?$/.test(strVal)) {
+        return {
+            valid: false,
+            reason: `Semantic mismatch: numeric field "${field.label || field.name}" requires a number, got "${strVal}".`
+        };
+    }
+
+    // 7. Total experience cannot answer tool-specific experience questions
+    const experiencePrompt = labelAndName.replace(/\bexperience in (?:a |an |the )?(?:similar|related|comparable|relevant) (?:role|capacity|position)\b/gi, 'experience');
+    const isToolSpecificExp = /\bexperience\s+(?:with|in|using)\s+(?!software|full[- ]?stack|backend|frontend|web|engineering|development|similar)\w+/i.test(experiencePrompt) ||
+        /\byears\s+of\s+(?!total|overall|work|relevant|professional|industry|software|full[- ]?stack|backend|frontend|engineering|development)\w+\s+experience\b/i.test(labelAndName);
+    if (isExperienceSource && isToolSpecificExp) {
+        return {
+            valid: false,
+            reason: `Semantic mismatch: tool-specific experience question "${field.label || field.name}" cannot be answered with total work experience.`
+        };
+    }
+
+    // 8. Expected CTC cannot answer current / last-drawn CTC questions
+    if (sourceStr.includes('expected_ctc') && /\b(?:current|present|last\s*drawn|existing)\s*(?:ctc|salary|compensation|pay)\b/i.test(labelAndName)) {
+        return {
+            valid: false,
+            reason: `Semantic mismatch: current/last-drawn CTC question "${field.label || field.name}" cannot use expected CTC.`
+        };
+    }
+
+    // 9. Foreign country work authorization / sponsorship cannot be answered with India-specific facts
+    const isIndiaAuthorizationFact = /^candidate_facts:(?:work_authorization_india|requires_sponsorship_india)$/.test(sourceStr);
+    if (isIndiaAuthorizationFact && FOREIGN_COUNTRY_REGEX.test(labelAndName) && !/\bindia\b/i.test(labelAndName)) {
+        return {
+            valid: false,
+            reason: `Semantic mismatch: foreign work authorization/sponsorship question "${field.label || field.name}" cannot use India-specific authorization.`
+        };
+    }
+
+    // 10. Foreign currency salary question cannot be answered with INR/LPA pay
+    if ((sourceStr.includes('ctc') || sourceStr.includes('salary')) && FOREIGN_CURRENCY_REGEX.test(labelAndName) && !INDIAN_CURRENCY_REGEX.test(labelAndName)) {
+        return {
+            valid: false,
+            reason: `Semantic mismatch: foreign currency compensation question "${field.label || field.name}" cannot use INR/LPA pay.`
+        };
+    }
+
     return { valid: true };
 }
 
@@ -183,6 +395,7 @@ export function mapFieldsToCandidateData(detectedFields = [], {
     // Strictly isolate application-scoped answers from global candidate answers
     const appAnswersMap = new Map();
     const globalAnswersMap = new Map();
+    const globalSignatureMap = new Map();
 
     for (const a of candidateAnswers) {
         if (!a.confirmed_by_user && a.confidence < 0.9) continue;
@@ -196,7 +409,11 @@ export function mapFieldsToCandidateData(detectedFields = [], {
             // Other applications' scoped answers are strictly excluded
         } else {
             globalAnswersMap.set(a.question_key.toLowerCase(), a);
-            if (a.question_text) globalAnswersMap.set(a.question_text.toLowerCase().trim(), a);
+            if (a.question_text) {
+                globalAnswersMap.set(a.question_text.toLowerCase().trim(), a);
+                const sig = normalizeQuestionSignature(a.question_text);
+                if (sig) globalSignatureMap.set(sig, a);
+            }
         }
     }
 
@@ -278,6 +495,12 @@ export function mapFieldsToCandidateData(detectedFields = [], {
                         source = 'candidate_facts:contact-location';
                     }
                     break;
+                case FIELD_CLASSIFICATIONS.COUNTRY:
+                    if (profile.country) {
+                        mappedValue = profile.country;
+                        source = 'candidate_facts:contact-country';
+                    }
+                    break;
                 case FIELD_CLASSIFICATIONS.LINKEDIN:
                     if (profile.linkedin) {
                         mappedValue = profile.linkedin;
@@ -330,11 +553,119 @@ export function mapFieldsToCandidateData(detectedFields = [], {
                         reason = 'Verified resume PDF path not supplied';
                     }
                     break;
-                case FIELD_CLASSIFICATIONS.TOTAL_EXPERIENCE:
-                    mappedValue = '7 months';
-                    source = 'candidate_facts:experience-summary';
-                    status = 'mapped';
+                case FIELD_CLASSIFICATIONS.TOTAL_EXPERIENCE: {
+                    const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                    const isTotalExplicit = /\b(?:total|overall)\s+(?:work\s+)?experience\b/i.test(labelLower);
+                    const isToolSpecific = !isTotalExplicit && /\bexperience\s+(?:with|in|using)\s+(?!a\b|an\b|the\b|similar\b|related\b|comparable\b|relevant\b|software\b|full[- ]?stack\b|backend\b|frontend\b|web\b|engineering\b|development\b)\w+/i.test(labelLower);
+                    if (!isToolSpecific) {
+                        if ((field.type || '').toLowerCase() === 'number') {
+                            if (labelLower.includes('month') && profile.totalExperienceMonths !== null) {
+                                mappedValue = String(profile.totalExperienceMonths);
+                                source = 'candidate_facts:experience-months';
+                            } else if (profile.totalExperienceYears !== null) {
+                                mappedValue = String(profile.totalExperienceYears);
+                                source = 'candidate_facts:experience-years';
+                            } else if (profile.totalExperienceMonths !== null) {
+                                mappedValue = String(Number((profile.totalExperienceMonths / 12).toFixed(2)));
+                                source = 'candidate_facts:experience-years';
+                            }
+                        } else if (profile.totalExperienceMonths !== null) {
+                            mappedValue = profile.totalExperienceMonths < 12
+                                ? `${profile.totalExperienceMonths} months`
+                                : `${profile.totalExperienceYears ?? Number((profile.totalExperienceMonths / 12).toFixed(1))} years`;
+                            source = 'candidate_facts:experience-summary';
+                        } else if (profile.totalExperienceYears !== null) {
+                            mappedValue = `${profile.totalExperienceYears} years`;
+                            source = 'candidate_facts:experience-summary';
+                        }
+                    }
                     break;
+                }
+                case FIELD_CLASSIFICATIONS.NOTICE_PERIOD: {
+                    const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                    if ((field.type || '').toLowerCase() !== 'date' && !labelLower.includes('last working day')) {
+                        if (profile.noticePeriodDays !== null) {
+                            if ((field.type || '').toLowerCase() === 'number') {
+                                mappedValue = String(profile.noticePeriodDays);
+                            } else {
+                                mappedValue = profile.noticePeriodDays === 0
+                                    ? 'Immediately (0 days notice)'
+                                    : `${profile.noticePeriodDays} days`;
+                            }
+                            source = 'candidate_facts:notice-period';
+                        }
+                    }
+                    break;
+                }
+                case FIELD_CLASSIFICATIONS.WORK_AUTHORIZATION: {
+                    const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                    const mentionsForeign = FOREIGN_COUNTRY_REGEX.test(labelLower);
+                    if (!mentionsForeign && (labelLower.includes('india') || profile.country === 'India') && profile.workAuthIndia === true) {
+                        mappedValue = 'Yes';
+                        source = 'candidate_facts:work_authorization_india';
+                    }
+                    break;
+                }
+                case FIELD_CLASSIFICATIONS.VISA_SPONSORSHIP: {
+                    const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                    const mentionsForeign = FOREIGN_COUNTRY_REGEX.test(labelLower);
+                    if (!mentionsForeign && (labelLower.includes('india') || profile.country === 'India') && profile.requiresSponsorshipIndia === false) {
+                        mappedValue = 'No';
+                        source = 'candidate_facts:requires_sponsorship_india';
+                    }
+                    break;
+                }
+                case FIELD_CLASSIFICATIONS.RELOCATION: {
+                    const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                    if (profile.openToRelocation === true) {
+                        const mentionsForeign = /\b(?:us|u\.s\.|united states|uk|london|new york|san francisco|berlin|toronto|singapore|sydney)\b/i.test(labelLower);
+                        if (!mentionsForeign) {
+                            const mentionsHyd = labelLower.includes('hyderabad');
+                            if (!mentionsHyd || profile.hyderabadRelocationConfirmed === true) {
+                                mappedValue = 'Yes';
+                                source = 'candidate_facts:open_to_relocation';
+                            }
+                        }
+                    }
+                    break;
+                }
+                case FIELD_CLASSIFICATIONS.CURRENT_CTC:
+                    if (profile.currentCtcInr !== null || profile.currentCtcLpa !== null) {
+                        const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                        mappedValue = (labelLower.includes('lpa') || labelLower.includes('lakh')) && profile.currentCtcLpa !== null
+                            ? String(profile.currentCtcLpa)
+                            : String(profile.currentCtcInr ?? profile.currentCtcLpa);
+                        source = 'candidate_facts:current_ctc';
+                    }
+                    break;
+                case FIELD_CLASSIFICATIONS.EXPECTED_CTC:
+                case FIELD_CLASSIFICATIONS.SALARY: {
+                    const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
+                    const isCurrentQuery = /\b(?:current|present|last\s*drawn|existing)\b/i.test(labelLower);
+                    const isForeignCurrency = FOREIGN_CURRENCY_REGEX.test(labelLower) && !INDIAN_CURRENCY_REGEX.test(labelLower);
+                    if (!isCurrentQuery && !isForeignCurrency) {
+                        // Respect explicit unconfirmed answer_bank row if db is present
+                        let bankBlocks = false;
+                        if (db) {
+                            const bankAns = getAnswerForIntent(db, CANONICAL_INTENTS.EXPECTED_CTC, { applicationId });
+                            if (bankAns && bankAns.sensitive && !bankAns.confirmed_by_user) {
+                                bankBlocks = true;
+                            }
+                        }
+                        if (!bankBlocks && (profile.expectedCtcInr !== null || profile.expectedCtcLpa !== null)) {
+                            if (labelLower.includes('lpa') || labelLower.includes('lakh')) {
+                                mappedValue = profile.expectedCtcLpa !== null ? `${profile.expectedCtcLpa} LPA` : String(profile.expectedCtcInr);
+                                if ((field.type || '').toLowerCase() === 'number' && profile.expectedCtcLpa !== null) {
+                                    mappedValue = String(profile.expectedCtcLpa);
+                                }
+                            } else {
+                                mappedValue = String(profile.expectedCtcInr ?? profile.expectedCtcLpa);
+                            }
+                            source = 'candidate_facts:expected_ctc';
+                        }
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -361,16 +692,22 @@ export function mapFieldsToCandidateData(detectedFields = [], {
 
         // 2. Check candidate_answers for confirmed global custom or sensitive answers
         if (!mappedValue) {
-            // Fall back to global confirmed answers
-            if (!mappedValue) {
-                for (const key of keyCandidates) {
-                    if (globalAnswersMap.has(key)) {
-                        const ans = globalAnswersMap.get(key);
-                        mappedValue = ans.answer_value;
-                        source = `candidate_answers:${ans.question_key}`;
-                        status = 'mapped';
-                        break;
-                    }
+            for (const key of keyCandidates) {
+                if (globalAnswersMap.has(key)) {
+                    const ans = globalAnswersMap.get(key);
+                    mappedValue = ans.answer_value;
+                    source = `candidate_answers:${ans.question_key}`;
+                    status = 'mapped';
+                    break;
+                }
+            }
+            if (!mappedValue && field.label) {
+                const sig = normalizeQuestionSignature(field.label);
+                if (sig && globalSignatureMap.has(sig)) {
+                    const ans = globalSignatureMap.get(sig);
+                    mappedValue = ans.answer_value;
+                    source = `candidate_answers:${ans.question_key}`;
+                    status = 'mapped';
                 }
             }
         }
@@ -542,13 +879,23 @@ export function recordUserAnswer({
         answerValue = validation.normalizedValue;
     }
 
-    const isStandardGlobalKey = isGlobal || [
+    const STRICTLY_PER_APP_PATTERN = /\b(?:how did you hear|referral|referred by|why\s+(?:this\s+)?company|why\s+us|why\s+join|previously\s+(?:worked|employed)|prior\s+employment|consent|attest|certify|acknowledge|gender|race|ethnicity|veteran|disability)\b/i;
+    const combinedQuestionText = `${questionKey} ${questionText || ''}`;
+    const isPerAppOnly = STRICTLY_PER_APP_PATTERN.test(combinedQuestionText);
+
+    if (isPerAppOnly && !applicationId) {
+        throw new Error(`Per-application question "${questionKey}" requires an applicationId and cannot be saved globally.`);
+    }
+
+    const blockedFromGlobal = isGlobal && isPerAppOnly;
+
+    const isStandardGlobalKey = !blockedFromGlobal && (isGlobal || [
         'work_authorization_india',
         'work_authorization_us',
         'contact-email',
         'contact-phone',
         'contact-location'
-    ].includes(questionKey.toLowerCase());
+    ].includes(questionKey.toLowerCase()));
 
     const effectiveKey = (!isStandardGlobalKey && applicationId)
         ? `app:${applicationId}:${questionKey}`

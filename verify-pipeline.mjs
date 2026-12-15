@@ -36,7 +36,7 @@ mkdirSync(REPORTS_DIR, { recursive: true });
 const CANONICAL_STATUSES = [
   'evaluated', 'applied', 'responded', 'interview',
   'offer', 'rejected', 'discarded', 'skip', 'withdrawn',
-  'needs_user_input', 'uncertain_outcome'
+  'needs_user_input', 'uncertain_outcome', 'ready_for_review'
 ];
 
 const ALIASES = {
@@ -50,6 +50,7 @@ const ALIASES = {
   'no aplicar': 'skip', 'no_aplicar': 'skip', 'monitor': 'skip', 'geo blocker': 'skip',
   'withdrawn': 'withdrawn', 'retirado': 'withdrawn', 'retirada': 'withdrawn',
   'needs input': 'needs_user_input', 'needs_input': 'needs_user_input', 'needs_user_input': 'needs_user_input',
+  'ready for review': 'ready_for_review',
   'uncertain': 'uncertain_outcome', 'uncertain_outcome': 'uncertain_outcome'
 };
 

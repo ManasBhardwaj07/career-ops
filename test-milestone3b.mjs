@@ -525,9 +525,10 @@ async function runSuite() {
         assert.strictEqual(res.eligibility, 'PASS');
     });
 
-    test('Gate Combo 15: Foreign USD salary ($80k/yr) passes compensation floor', () => {
-        const res = eligibilityCheck({ title: 'Software Engineer', location: 'Remote, India', remote_type: 'remote', description: 'Salary: $80,000 - $100,000 per year.' }, facts);
-        assert.strictEqual(res.eligibility, 'PASS');
+    test('Gate Combo 15: Foreign USD salary requires review when no comparable INR amount is stated', () => {
+        const res = eligibilityCheck({ title: 'Software Engineer', location: 'Remote, India', remote_type: 'remote', description: 'Remote position open to candidates in India. Salary: $80,000 - $100,000 per year.' }, facts);
+        assert.strictEqual(res.eligibility, 'UNKNOWN');
+        assert.strictEqual(res.gates.find(gate => gate.gate === 'compensation').outcome, 'UNKNOWN');
     });
 
     test('Gate Combo 16: National security clearance strictly required fails', () => {
@@ -758,7 +759,7 @@ async function runSuite() {
     test('Batch A.1 Sponsorship: Foreign hybrid with sponsorship and confirmed relocation has unresolved visa pathway (UNKNOWN)', () => {
         const factsWithRelo = [
             ...facts,
-            { id: 'fact-pref-relo', identifier: 'relocation_international', category: 'preference', value: 'Willing to relocate internationally to the UK or Europe' }
+            { id: 'fact-pref-relo', identifier: 'relocation_international', category: 'preference', value: 'Willing to relocate internationally to the UK or Europe', verified: 1 }
         ];
         const res = eligibilityCheck({
             title: 'Software Engineer',
@@ -776,7 +777,7 @@ async function runSuite() {
     test('Batch A.1 Sponsorship: Foreign role with confirmed applicable work authorization passes with evidence', () => {
         const factsWithUkAuth = [
             ...facts,
-            { id: 'fact-auth-uk', identifier: 'work_authorization_uk', category: 'work_authorization', value: 'Authorized to work in United Kingdom' }
+            { id: 'fact-auth-uk', identifier: 'work_authorization_uk', category: 'work_authorization', value: 'Authorized to work in United Kingdom', verified: 1 }
         ];
         const res = eligibilityCheck({
             title: 'Software Engineer',

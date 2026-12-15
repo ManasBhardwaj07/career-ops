@@ -17,9 +17,9 @@
  *    12. Strict submission authorization enforcement (default MANUAL_REVIEW)
  */
 
-import { createHash } from 'crypto';
-import { mkdirSync } from 'fs';
+import { existsSync, mkdirSync } from 'fs';
 import { resolve } from 'path';
+import { getDb } from '../db/db.mjs';
 import {
     getJob,
     getJobByUrl,
@@ -50,15 +50,42 @@ import { createBrowserSession } from './browser/session.mjs';
 import { detectApplicationPortal } from './detection/detect-portal.mjs';
 import { getAdapterForPortal } from './adapters/index.mjs';
 import { mapFieldsToCandidateData } from './autofill/answer-mapper.mjs';
+import { attachCoverLetter } from './documents/attach-resume.mjs';
+import { getAnswerForIntent, CANONICAL_INTENTS } from './answers/bank.mjs';
 import { validateApplication } from './validation/validate-application.mjs';
 import { buildReviewPacket } from './review/build-review-packet.mjs';
-import { canProceedToSubmit } from './submission/policy.mjs';
+import { canProceedToSubmit, computeApplicationPayloadDigest } from './submission/policy.mjs';
 import { submitApplication } from './submission/submit.mjs';
+import { installSubmitLock } from './browser/submit-lock.mjs';
+import { isVerifiedFact } from '../config/candidate-profile.mjs';
+
+function snapshotMappedFields(mappings) {
+    return mappings.filter(field => field.status === 'mapped').map(field => ({
+        name: field.name,
+        id: field.id,
+        label: field.label,
+        value: field.mappedValue,
+        selector: field.selector,
+        classification: field.classification
+    }));
+}
+
+async function waitForFormControls(page) {
+    const controls = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select, [role="combobox"], [contenteditable="true"]';
+    try {
+        await page.waitForSelector(controls, { state: 'visible', timeout: 15000 });
+    } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+        // Closed postings and authentication pages may have no form. Let the
+        // workflow's existing field and attachment checks report the blocker.
+    }
+}
 
 function extractCandidateContact(options = {}, candidateFacts = []) {
-    const rawName = options.candidateName || candidateFacts.find(f => f.identifier === 'full_name' || f.identifier === 'name' || f.fact_type === 'full_name' || f.fact_type === 'name')?.value || null;
-    const rawEmail = options.candidateEmail || candidateFacts.find(f => f.identifier === 'email' || f.identifier === 'contact-email' || f.fact_type === 'email')?.value || null;
-    const rawPhone = options.candidatePhone || candidateFacts.find(f => f.identifier === 'phone' || f.identifier === 'contact-phone' || f.fact_type === 'phone')?.value || null;
+    const verified = candidateFacts.filter(isVerifiedFact);
+    const rawName = options.candidateName || verified.find(f => f.identifier === 'full_name' || f.identifier === 'name' || f.fact_type === 'full_name' || f.fact_type === 'name')?.value || null;
+    const rawEmail = options.candidateEmail || verified.find(f => f.identifier === 'email' || f.identifier === 'contact-email' || f.fact_type === 'email')?.value || null;
+    const rawPhone = options.candidatePhone || verified.find(f => f.identifier === 'phone' || f.identifier === 'contact-phone' || f.fact_type === 'phone')?.value || null;
 
     const sanitize = (val) => {
         if (!val) return null;
@@ -74,6 +101,19 @@ function extractCandidateContact(options = {}, candidateFacts = []) {
         candidateEmail: sanitize(rawEmail),
         candidatePhone: sanitize(rawPhone)
     };
+}
+
+async function captureReviewScreenshot(page, applicationId, logger) {
+    try {
+        const dir = resolve(process.cwd(), 'output/screenshots');
+        mkdirSync(dir, { recursive: true });
+        const screenshotPath = resolve(dir, `${applicationId}_dryrun.png`);
+        await page.screenshot({ path: screenshotPath, fullPage: true, timeout: 10000 });
+        return screenshotPath;
+    } catch (error) {
+        logger(`[Screenshot Notice] Could not capture screenshot: ${error.message}`);
+        return null;
+    }
 }
 
 /**
@@ -223,17 +263,19 @@ export async function runApplicationWorkflow(jobId, options = {}) {
     let resumePath = null;
 
     // Check if a tailored resume version already exists for this job
-    if (existingApp?.resume_version_id) {
+    if (existingApp?.resume_version_id && !options.forceCompile) {
         resumeVersion = getResumeVersion(existingApp.resume_version_id);
-        if (resumeVersion) resumePath = resumeVersion.file_path;
+        if (resumeVersion?.file_path && existsSync(resumeVersion.file_path)) {
+            resumePath = resumeVersion.file_path;
+        } else {
+            resumeVersion = null;
+        }
     }
 
     if (!resumeVersion) {
         logger('Generating / resolving evidence-grounded tailored resume...');
-        const resumeResult = await generateResume({
-            jobId,
-            dryRun
-        });
+        // Staging always needs a registered PDF, including when submission is disabled by dryRun.
+        const resumeResult = await generateResume({ jobId, forceCompile: options.forceCompile });
         resumeVersion = getResumeVersion(resumeResult.resumeVersionId);
         resumePath = resumeResult.pdfPath;
     }
@@ -265,6 +307,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
         browser: options.browser,
         channel: options.channel,
         executablePath: options.executablePath,
+        cdpUrl: options.cdpUrl,
         logger
     });
 
@@ -289,14 +332,13 @@ export async function runApplicationWorkflow(jobId, options = {}) {
         });
 
         const page = await session.getPage();
+        await installSubmitLock(page);
         if (options.htmlContent) {
             await page.setContent(options.htmlContent);
+            await installSubmitLock(page);
         } else {
             await session.navigate(portalUrl);
-            try {
-                await page.waitForSelector('input, textarea, select, form', { timeout: 15000 });
-            } catch {}
-            await page.waitForTimeout(2500);
+            await waitForFormControls(page);
         }
 
         // ── 8. Detect Portal Platform & Resolve Adapter ───────────────────────
@@ -324,7 +366,8 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             candidateFacts,
             candidateAnswers,
             resumePath,
-            applicationId
+            applicationId,
+            db: getDb()
         });
 
         logger(`Mapped ${fieldMapping.mappedCount} fields to verified candidate facts`);
@@ -356,6 +399,48 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             logger(`⚠️ Resume attachment could not locate file input: ${resumeAttachResult.error}`);
         } else {
             logger(`Resume attached successfully via ${resumeAttachResult.targetSelector}`);
+            // ATS resume auto-parsers (e.g. Greenhouse) can overwrite form inputs after upload; re-apply verified values
+            await currentAdapter.fill(page, fieldMapping.mappings);
+        }
+
+        // ── 12b. Attach Cover Letter PDF whenever a cover-letter upload control is present ──
+        const coverLetterField = rawFields.find(f => f.classification === 'cover_letter' && f.type === 'file');
+        if (coverLetterField && options.includeCoverLetter !== false) {
+            try {
+                const db = getDb();
+                const coverAns = getAnswerForIntent(db, CANONICAL_INTENTS.COVER_LETTER, { applicationId });
+                const contact = extractCandidateContact(options, candidateFacts);
+                const { roleSanitized, runtimeName, runtimeEmail, runtimePhone } = await import('../resume/generate-latex-resume.mjs').then(async m => {
+                    const v = await import('../resume/validate-pdf.mjs');
+                    const rt = v.resolveRuntimeCandidateIdentity();
+                    return {
+                        ...m.getResumeDestinationPath(job),
+                        runtimeName: rt.name,
+                        runtimeEmail: rt.email,
+                        runtimePhone: rt.phone
+                    };
+                });
+                const candName = contact.candidateName || runtimeName || 'Candidate';
+                const candEmail = contact.candidateEmail || runtimeEmail || '';
+                const candPhone = contact.candidatePhone || runtimePhone || '';
+                const bodyText = coverAns?.content || `Dear Hiring Team,\n\nI am writing to express my interest in the ${job.title} role at ${company?.name || 'your company'}. With hands-on full-stack and backend engineering experience across TypeScript, Node.js, PostgreSQL, Redis, Docker, and React, I look forward to contributing to your engineering team.\n\nSincerely,\n${candName}`;
+                const coverDir = resolve(process.cwd(), 'output/cover-letters');
+                mkdirSync(coverDir, { recursive: true });
+                const coverPdfPath = resolve(coverDir, `${candName.replace(/[^a-zA-Z0-9]+/g, '_')}_Cover_Letter.pdf`);
+                const coverPage = await page.context().newPage();
+                try {
+                    const esc = (s) => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+                    await coverPage.setContent(`<html><body style="font-family: Arial, sans-serif; margin: 48px; line-height: 1.5; color: #111;"><h2 style="margin-bottom:4px;">${esc(candName)}</h2><p style="margin-top:0;color:#555;font-size:13px;">${esc(candEmail)}${candPhone ? ' | ' + esc(candPhone) : ''}</p><hr/><p style="white-space:pre-wrap;font-size:14px;">${esc(bodyText)}</p></body></html>`);
+                    await coverPage.pdf({ path: coverPdfPath, format: 'A4', printBackground: true });
+                } finally {
+                    await coverPage.close().catch(() => {});
+                }
+                await attachCoverLetter(page, { pdfPath: coverPdfPath, logger });
+                // Re-apply mapped fields in case cover-letter upload triggers a form re-render
+                await currentAdapter.fill(page, fieldMapping.mappings);
+            } catch (coverErr) {
+                logger(`⚠️ Cover letter generation/upload notice: ${coverErr.message}`);
+            }
         }
 
         // ── 13. Mandatory Human Verification Check ────────────────────────────
@@ -422,23 +507,12 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 }
             }
 
-            const completedFields = fieldMapping.mappings
-                .filter(m => m.status === 'mapped')
-                .map(m => ({
-                    name: m.name,
-                    id: m.id,
-                    label: m.label,
-                    value: m.mappedValue,
-                    selector: m.selector,
-                    classification: m.classification
-                }));
-
             const checkpoint = {
                 formStep: 1,
                 fieldsDetected: rawFields.length,
                 fieldsMapped: fieldMapping.mappedCount,
                 unknownRequiredCount: fieldMapping.unknownRequiredFields.length,
-                completedFields,
+                completedFields: snapshotMappedFields(fieldMapping.mappings),
                 pendingQuestions,
                 resumeAttached: resumeAttachResult.success,
                 portalUrl,
@@ -446,16 +520,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 lastCheckpointAt: new Date().toISOString()
             };
 
-            let screenshotPath = null;
-            try {
-                mkdirSync(resolve(process.cwd(), 'output/screenshots'), { recursive: true });
-                screenshotPath = resolve(process.cwd(), `output/screenshots/${applicationId}_dryrun.png`);
-                await page.screenshot({ path: screenshotPath, fullPage: true });
-                logger(`[Screenshot Captured] Saved live dry-run form screenshot to: ${screenshotPath}`);
-            } catch (ssErr) {
-                logger(`[Screenshot Notice] Could not capture screenshot: ${ssErr.message}`);
-            }
-
+            const screenshotPath = await captureReviewScreenshot(page, applicationId, logger);
             checkpoint.screenshotPath = screenshotPath;
 
             updateApplicationExecution(applicationId, {
@@ -478,17 +543,85 @@ export async function runApplicationWorkflow(jobId, options = {}) {
 
         // ── 14. Handle Multi-Step Progression if present ──────────────────────
         const nextStepResult = await currentAdapter.handleNextStep(page);
-        if (nextStepResult.clicked) {
+        if (nextStepResult.blockedSubmit || nextStepResult.skippedSubmitControl) {
+            logger(`⚠️ Multi-step navigation guard: ${nextStepResult.reason}`);
+        } else if (nextStepResult.clicked) {
             logger(`Progressed multi-step form: clicked "${nextStepResult.buttonText}"`);
-            await page.waitForTimeout(1000);
+            await waitForFormControls(page);
         }
 
         // ── 15. Form Validation ───────────────────────────────────────────────
+        const hasResumeUpload = rawFields.some(f => f.classification === 'resume' || (f.type === 'file' && f.classification !== 'cover_letter'));
+        const requiresResumeAttachment = Boolean(resumePath) || hasResumeUpload;
         const validationResult = await validateApplication(page, {
             mappedFields: fieldMapping.mappings,
+            fillResult,
             resumeAttached: resumeAttachResult.success,
             adapter: currentAdapter
         });
+
+        const canReachReadyForReview = validationResult.valid && (!requiresResumeAttachment || resumeAttachResult.success) && !nextStepResult.blockedSubmit;
+        if (!canReachReadyForReview) {
+            const blockerMsg = nextStepResult.blockedSubmit
+                ? nextStepResult.reason
+                : (!resumeAttachResult.success && requiresResumeAttachment
+                    ? `Resume attachment failed: ${resumeAttachResult.error || 'No verified resume upload control attached'}`
+                    : `Form validation failed: ${(validationResult.errors || []).join('; ')}`);
+            logger(`⚠️ Cannot reach READY_FOR_REVIEW: ${blockerMsg}`);
+
+            updateApplicationState(applicationId, APPLICATION_STATES.NEEDS_USER_INPUT, {
+                actor: 'system',
+                eventType: 'needs_user_input',
+                message: blockerMsg,
+                payload: {
+                    validationErrors: validationResult.errors || [],
+                    resumeAttached: resumeAttachResult.success
+                }
+            });
+
+            const contactInfo = extractCandidateContact(options, candidateFacts);
+            reviewPacket = buildReviewPacket({
+                applicationId,
+                job,
+                company,
+                portalType: detectedPortal.type,
+                portalUrl,
+                candidateName: contactInfo.candidateName,
+                candidateEmail: contactInfo.candidateEmail,
+                candidatePhone: contactInfo.candidatePhone,
+                resumeVersion,
+                mappedFields: fieldMapping.mappings,
+                validationResult,
+                submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW',
+                authorization: explicitAuthorization,
+                outputDir: options.reviewPacketsDir || options.outputDir
+            });
+
+            const screenshotPath = await captureReviewScreenshot(page, applicationId, logger);
+            updateApplicationExecution(applicationId, {
+                review_packet_path: reviewPacket.mdPath,
+                execution_metadata_json: {
+                    fieldsDetected: rawFields.length,
+                    fieldsMapped: fieldMapping.mappedCount,
+                    resumeAttached: resumeAttachResult.success,
+                    validationPassed: validationResult.valid,
+                    validationErrors: validationResult.errors || [],
+                    screenshotPath
+                }
+            });
+
+            return {
+                applicationId,
+                status: APPLICATION_STATES.NEEDS_USER_INPUT,
+                portalType: detectedPortal.type,
+                reviewPacketPath: reviewPacket.mdPath,
+                screenshotPath,
+                validation: validationResult,
+                canProceedToSubmit: false,
+                policyReason: blockerMsg,
+                session
+            };
+        }
 
         // ── 16. Generate Review Packet & Transition to READY_FOR_REVIEW ───────
         updateApplicationState(applicationId, APPLICATION_STATES.READY_FOR_REVIEW, {
@@ -516,13 +649,17 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             outputDir: options.reviewPacketsDir || options.outputDir
         });
 
+        const screenshotPath = await captureReviewScreenshot(page, applicationId, logger);
         updateApplicationExecution(applicationId, {
             review_packet_path: reviewPacket.mdPath,
             execution_metadata_json: {
                 fieldsDetected: rawFields.length,
                 fieldsMapped: fieldMapping.mappedCount,
                 resumeAttached: resumeAttachResult.success,
-                validationPassed: validationResult.valid
+                validationPassed: validationResult.valid,
+                completedFields: snapshotMappedFields(fieldMapping.mappings),
+                pendingQuestions: [],
+                screenshotPath
             }
         });
 
@@ -538,7 +675,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             explicitAuthorization
         });
 
-        if (autoSubmit && policyCheck.allowed) {
+        if (!dryRun && autoSubmit && policyCheck.allowed) {
             logger('Auto-submit authorized. Proceeding to final submission...');
             const submitResult = await submitApplication(page, {
                 application: getApplication(applicationId),
@@ -558,6 +695,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 status: APPLICATION_STATES.READY_FOR_REVIEW,
                 portalType: detectedPortal.type,
                 reviewPacketPath: reviewPacket.mdPath,
+                screenshotPath,
                 validation: validationResult,
                 canProceedToSubmit: policyCheck.allowed,
                 policyReason: policyCheck.reason,
@@ -703,6 +841,10 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         profileDir: options.profileDir || options.sessionDir || undefined,
         allowedLocalOrigins: options.allowedLocalOrigins || [],
         enableEgressProxy: Boolean(options.enableEgressProxy),
+        browser: options.browser,
+        channel: options.channel,
+        executablePath: options.executablePath,
+        cdpUrl: options.cdpUrl,
         logger
     });
 
@@ -713,15 +855,14 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
     try {
         const portalUrl = app.portal_url || job.job_url || job.id;
         const page = await session.getPage();
+        await installSubmitLock(page);
 
         if (options.htmlContent) {
             await page.setContent(options.htmlContent);
+            await installSubmitLock(page);
         } else {
-            await session.navigate(portalUrl);
-            try {
-                await page.waitForSelector('input, textarea, select, form', { timeout: 15000 });
-            } catch {}
-            await page.waitForTimeout(2500);
+            if (!options.reuseOpenPage || page.url() !== portalUrl) await session.navigate(portalUrl);
+            await waitForFormControls(page);
         }
 
         detectedPortal = await detectApplicationPortal(portalUrl, page);
@@ -733,7 +874,8 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             candidateFacts,
             candidateAnswers,
             resumePath,
-            applicationId
+            applicationId,
+            db: getDb()
         });
 
         // Verify that now all required and sensitive fields are mapped
@@ -759,32 +901,35 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         const fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
         logger(`Successfully populated ${fillResult.successfulCount} fields`);
 
-        // Attach resume if needed (re-verify on current page DOM if file input is empty)
-        const hasUnattachedFileInput = await page.evaluate(() => {
-            const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
-            return fileInputs.length > 0 && fileInputs.some(inp => !inp.files || inp.files.length === 0);
-        });
-
-        let resumeAttached = metadata.resumeAttached || false;
-        if (resumePath && (hasUnattachedFileInput || !resumeAttached || submit)) {
+        // Reopening the portal requires fresh proof of attachment on the current form.
+        let resumeAttached = false;
+        if (resumePath) {
             logger(`Attaching resume PDF: ${resumePath}`);
             const attachRes = await currentAdapter.attachResume(page, {
                 resumeVersion,
                 pdfPath: resumePath
             });
             resumeAttached = attachRes.success;
+            if (resumeAttached) {
+                await currentAdapter.fill(page, fieldMapping.mappings);
+            }
         }
 
         // Handle multi-step if present
         const nextStepResult = await currentAdapter.handleNextStep(page);
-        if (nextStepResult.clicked) {
+        if (nextStepResult.blockedSubmit || nextStepResult.skippedSubmitControl) {
+            logger(`⚠️ Multi-step navigation guard: ${nextStepResult.reason}`);
+        } else if (nextStepResult.clicked) {
             logger(`Progressed multi-step form: clicked "${nextStepResult.buttonText}"`);
-            await page.waitForTimeout(1000);
+            await waitForFormControls(page);
         }
 
         // Validate form
+        const hasResumeUpload = rawFields.some(f => f.classification === 'resume' || (f.type === 'file' && f.classification !== 'cover_letter'));
+        const requiresResumeAttachment = Boolean(resumePath) || hasResumeUpload;
         const validationResult = await validateApplication(page, {
             mappedFields: fieldMapping.mappings,
+            fillResult,
             resumeAttached,
             adapter: currentAdapter
         });
@@ -797,19 +942,10 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             }
 
             // Live form verification against payload_digest
-            const liveCompletedFields = fieldMapping.mappings
-                .filter(m => m.status === 'mapped')
-                .map(m => ({
-                    name: m.name || m.id || '',
-                    value: String(m.mappedValue || '')
-                }))
-                .sort((a, b) => a.name.localeCompare(b.name));
-
-            const livePayloadContent = JSON.stringify({
-                resume_version_id: app.resume_version_id || null,
-                completedFields: liveCompletedFields
+            const livePayloadDigest = computeApplicationPayloadDigest({
+                resume_version_id: app.resume_version_id,
+                execution_metadata_json: { completedFields: snapshotMappedFields(fieldMapping.mappings) }
             });
-            const livePayloadDigest = createHash('sha256').update(livePayloadContent).digest('hex');
 
             const activeAuth = policyCheck.authorization;
             if (activeAuth.payload_digest && livePayloadDigest !== activeAuth.payload_digest) {
@@ -835,6 +971,32 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             });
 
             return submitResult;
+        }
+
+        if (!validationResult.valid || (requiresResumeAttachment && !resumeAttached) || nextStepResult.blockedSubmit) {
+            const blockerMsg = nextStepResult.blockedSubmit
+                ? nextStepResult.reason
+                : (!resumeAttached && requiresResumeAttachment
+                    ? 'Resume attachment missing or no upload control found on form'
+                    : `Form validation failed: ${(validationResult.errors || []).join('; ')}`);
+            updateApplicationState(applicationId, APPLICATION_STATES.NEEDS_USER_INPUT, {
+                actor: 'system',
+                eventType: 'needs_user_input',
+                message: blockerMsg,
+                payload: {
+                    validationErrors: validationResult.errors || [],
+                    resumeAttached
+                }
+            });
+            return {
+                applicationId,
+                status: APPLICATION_STATES.NEEDS_USER_INPUT,
+                resumed: false,
+                portalType: detectedPortal.type,
+                validation: validationResult,
+                canProceedToSubmit: false,
+                policyReason: blockerMsg
+            };
         }
 
         // Transition to READY_FOR_REVIEW
@@ -868,12 +1030,7 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             formStep: metadata.formStep || 1,
             fieldsDetected: rawFields.length,
             fieldsMapped: fieldMapping.mappedCount,
-            completedFields: fieldMapping.mappings.filter(m => m.status === 'mapped').map(m => ({
-                name: m.name,
-                id: m.id,
-                label: m.label,
-                value: m.mappedValue
-            })),
+            completedFields: snapshotMappedFields(fieldMapping.mappings),
             pendingQuestions: [],
             resumeAttached,
             validationPassed: validationResult.valid,

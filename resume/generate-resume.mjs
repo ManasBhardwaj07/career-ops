@@ -10,13 +10,12 @@
  * 6. Records immutable document record into SQLite resume_versions
  */
 
-import { writeFileSync, mkdirSync, existsSync } from 'fs';
 import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { chromium } from 'playwright';
 import { insertResumeVersion, getJob } from '../db/repo.mjs';
 import { buildResumeHtml } from './populate-template.mjs';
-import { checkResumeReuse, RESUME_VARIANTS, determineVariant } from './select-variant.mjs';
+import { RESUME_VARIANTS, determineVariant } from './select-variant.mjs';
 import { validatePdf } from './validate-pdf.mjs';
 import { getResumeDestinationPath, generateLatexResume } from './generate-latex-resume.mjs';
 
@@ -80,8 +79,6 @@ export async function generateResume(options = {}) {
         browserInstance = null
     } = options;
 
-    mkdirSync(outputDir, { recursive: true });
-
     let job = null;
     if (jobId) {
         job = getJob(jobId);
@@ -89,33 +86,14 @@ export async function generateResume(options = {}) {
 
     const resolvedVariant = variantLabel || determineVariant(job);
 
-    // 1. Check if an existing variant can be reused (avoid unnecessary tailoring)
-    if (!forceRegenerate) {
-        const reuseCheck = checkResumeReuse(jobId, resolvedVariant, { forceRegenerate });
-        if (reuseCheck.reuse && reuseCheck.existingVersion) {
-            const v = reuseCheck.existingVersion;
-            return {
-                resumeVersionId: v.id,
-                jobId: v.job_id,
-                variantLabel: v.variant_label,
-                pdfPath: v.file_path,
-                htmlPath: v.html_path,
-                pageCount: v.page_count,
-                tailored: Boolean(v.tailored),
-                reusedExisting: true,
-                dryRun,
-                reason: reuseCheck.reason
-            };
-        }
-    }
-
     // 2. Authoritative Engine: Evidence-Grounded LaTeX + Tectonic compilation (1-Page XeTeX)
     // Part H Requirement: One authoritative production generator, NO unvalidated fallback.
     const latexResult = await generateLatexResume({
         variantLabel: resolvedVariant,
         job,
         outputDir,
-        dryRun
+        dryRun,
+        forceCompile: options.forceCompile || forceRegenerate
     });
 
     if (!latexResult.compiled) {
@@ -141,7 +119,7 @@ export async function generateResume(options = {}) {
         evidenceUsed: latexResult.projectOrder || [],
         bulletsSelected: latexResult.selectedBullets || [],
         validationResult: latexResult.validationResult,
-        reusedExisting: false,
+        reusedExisting: Boolean(latexResult.reusedExisting),
         dryRun
     };
 }

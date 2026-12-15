@@ -211,7 +211,7 @@ function getMockGreenhouseHtml(suffix = '') {
     </div>
     <!-- Sensitive sponsorship question requiring explicit human confirmation -->
     <div class="field">
-      <label for="visasponsorship${s}">Will you now or in the future require visa sponsorship ${s}?</label>
+      <label for="visasponsorship${s}">Will you now or in the future require visa sponsorship to work in the United States ${s}?</label>
       <select id="visasponsorship${s}" name="visasponsorship${s}" required>
         <option value="">Select an option</option>
         <option value="yes">Yes</option>
@@ -1271,7 +1271,8 @@ await asyncTest('Full End-to-End Flow: Start -> Halt -> Answer -> Resume -> Revi
     console.log('   Step 2: Inspecting checkpoint pending questions...');
     const appRecord = getApplication(appId);
     const checkpoint = JSON.parse(appRecord.execution_metadata_json);
-    assert(checkpoint.pendingQuestions.length >= 3);
+    assert(checkpoint.pendingQuestions.some(question => question.key === `work_arrangement_${s}`));
+    assert(checkpoint.pendingQuestions.some(question => question.key === `visasponsorship_${s}`));
 
     // 4. Record human answers with explicit confirmation
     console.log('   Step 3: Recording confirmed human answers...');

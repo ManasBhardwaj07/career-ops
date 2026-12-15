@@ -15,6 +15,7 @@ import { fileURLToPath } from 'url';
 import { inflateSync } from 'zlib';
 import { chromium } from 'playwright';
 import { getDb } from '../db/db.mjs';
+import { loadCandidateProfiles, profileValue } from '../config/candidate-profile.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -26,31 +27,26 @@ export function resolveRuntimeCandidateIdentity() {
     let name = null;
     let email = null;
     let phone = null;
+    let linkedin = null;
 
     try {
         const db = getDb();
-        const facts = db.prepare("SELECT identifier, value FROM candidate_facts WHERE category IN ('identity', 'contact', 'personal')").all();
+        const facts = db.prepare("SELECT identifier, value FROM candidate_facts WHERE verified = 1 AND (category IN ('identity', 'contact', 'personal') OR identifier IN ('linkedin', 'linkedin_url', 'link-linkedin'))").all();
         for (const f of facts) {
             if (!name && (f.identifier === 'full_name' || f.identifier === 'name')) name = f.value;
             if (!email && (f.identifier === 'email' || f.identifier === 'contact-email')) email = f.value;
             if (!phone && (f.identifier === 'phone' || f.identifier === 'contact-phone')) phone = f.value;
+            if (!linkedin && ['linkedin', 'linkedin_url', 'link-linkedin'].includes(f.identifier)) linkedin = f.value;
         }
     } catch { }
 
-    if (!name || !email || !phone) {
-        for (const relPath of ['../config/autofill-profile.yml', '../config/profile.yml']) {
-            try {
-                const profilePath = resolve(__dirname, relPath);
-                if (existsSync(profilePath)) {
-                    const yamlText = readFileSync(profilePath, 'utf8');
-                    const nm = yamlText.match(/full_name:\s*(?:value:\s*)?["']?([^"'\n\r]+)["']?/);
-                    const em = yamlText.match(/email:\s*(?:value:\s*)?["']?([^"'\n\r]+)["']?/);
-                    const ph = yamlText.match(/phone:\s*(?:value:\s*)?["']?([^"'\n\r]+)["']?/);
-                    if (!name && nm) name = nm[1].trim();
-                    if (!email && em) email = em[1].trim();
-                    if (!phone && ph) phone = ph[1].trim();
-                }
-            } catch { }
+    if (!name || !email || !phone || !linkedin) {
+        for (const profile of loadCandidateProfiles()) {
+            const identity = profile.identity || profile.candidate || {};
+            name ||= profileValue(identity.full_name);
+            email ||= profileValue(identity.email);
+            phone ||= profileValue(identity.phone);
+            linkedin ||= profileValue(identity.linkedin) || profileValue(profile.links?.linkedin_url) || profileValue(profile.links?.linkedin);
         }
     }
 
@@ -62,10 +58,13 @@ export function resolveRuntimeCandidateIdentity() {
             lower === '+1-555-0100' || lower === '+1-555-0123';
     };
 
+    // Accept only HTTPS personal profiles and preserve the configured slug and trailing slash.
+    const linkedinProfile = typeof linkedin === 'string' && linkedin.trim().replace(/^(?=(?:www\.)?linkedin\.com\/)/i, 'https://');
     return {
         name: isPlaceholder(name) ? null : name,
         email: isPlaceholder(email) ? null : email,
-        phone: isPlaceholder(phone) ? null : phone
+        phone: isPlaceholder(phone) ? null : phone,
+        linkedin: /^https:\/\/(?:www\.)?linkedin\.com\/in\/[a-z0-9_-]+\/?$/i.test(linkedinProfile) ? linkedinProfile : null
     };
 }
 
@@ -81,7 +80,7 @@ export function resolveRuntimeCandidateValidationCriteria() {
 
     try {
         const db = getDb();
-        const facts = db.prepare("SELECT category, identifier, value FROM candidate_facts").all();
+        const facts = db.prepare("SELECT category, identifier, value FROM candidate_facts WHERE verified = 1").all();
         for (const f of facts) {
             if (f.category === 'education' && !university) {
                 const m = f.value.match(/,\s*([^(,]+)/);
@@ -350,6 +349,9 @@ export function validatePdf(pdfPathOrBuffer, expectedContent = {}) {
     } else if (!containsPhrase(expectedEmail)) {
         warnings.push(`Candidate email "${expectedEmail}" missing from extracted PDF text`);
     }
+    if (expectedContent.linkedin && !extractLinksFromPdf(buf).includes(expectedContent.linkedin)) {
+        errors.push('The PDF does not contain the configured LinkedIn profile link');
+    }
 
     // Check Education
     const expectedEdu = expectedContent.education
@@ -456,6 +458,7 @@ export function validateCompiledPdf(pdfPath, options = {}) {
     const runtime = resolveRuntimeCandidateIdentity();
 
     const val = validatePdf(buf, {
+        ...options,
         name: options.name || runtime.name,
         email: options.email || runtime.email
     });

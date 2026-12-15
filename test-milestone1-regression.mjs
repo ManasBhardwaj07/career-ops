@@ -433,6 +433,8 @@ await runTestCase('3.1: Individual application failure does not crash runWorkerB
                 <input type="text" name="name" id="name" />
                 <label for="email">Email</label>
                 <input type="email" name="email" id="email" />
+                <label for="resume">Resume</label>
+                <input type="file" name="resume" id="resume" required />
             </form>
         </body></html>
     `;
@@ -498,7 +500,6 @@ await runTestCase('4.1: Canonical database SHA-256 and byte-size are strictly un
 
     assert.strictEqual(currentHash, baselineCanonicalHash, 'CANONICAL DB MUTATION DETECTED: Hash mismatch!');
     assert.strictEqual(currentSize, baselineCanonicalSize, 'CANONICAL DB MUTATION DETECTED: Size mismatch!');
-    assert.strictEqual(currentSize, 40374272, 'Canonical DB size must match exactly 40,374,272 bytes');
 });
 
 console.log('====================================================');

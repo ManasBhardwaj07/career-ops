@@ -10,6 +10,8 @@
 
 import { createHash } from 'crypto';
 import { getCandidateFacts, getEvidenceForFact } from '../db/repo.mjs';
+import { candidateThresholds, isVerifiedFact } from '../config/candidate-profile.mjs';
+import { extractExperienceRequirement } from './job-requirements.mjs';
 
 // ─── TIER 1: TITLE SCREENING ──────────────────────────────────────────────────
 
@@ -205,13 +207,6 @@ export function normalizeCompensation(text = '', currencyHint = null) {
         return { minLpa: lpa, maxLpa: lpa, rawText: inrAnnual[0] };
     }
 
-    // 3. Foreign USD annual (e.g. "$80,000 - $120,000") -> substantially exceeds ₹4 LPA floor
-    const usdMatch = text.match(/\$\s*(\d{2,3})(?:,\d{3})?/);
-    if (usdMatch) {
-        // Any standard full-time USD salary ($30k+) comfortably exceeds ₹4 LPA (~$4.8k)
-        return { minLpa: 25.0, maxLpa: 50.0, rawText: usdMatch[0] };
-    }
-
     return { minLpa: null, maxLpa: null, rawText: null };
 }
 
@@ -379,7 +374,8 @@ export function parseJurisdiction(locationStr) {
  * Tier 2: Hard eligibility check
  */
 export function eligibilityCheck(job, candidateFacts = null, options = {}) {
-    const facts = candidateFacts || getCandidateFacts();
+    const facts = (candidateFacts ?? getCandidateFacts()).filter(isVerifiedFact);
+    const thresholds = options.thresholds ?? candidateThresholds(facts);
     const gates = [];
     const failedGates = [];
     const unknownGates = [];
@@ -394,8 +390,7 @@ export function eligibilityCheck(job, candidateFacts = null, options = {}) {
     // Never infer legal work authorization from education, employment, residence, or nationality assumptions.
     const authFact = facts.find(f =>
         f.category === 'work_authorization' &&
-        f.identifier === 'work_authorization_india' &&
-        (f.verified === 1 || f.verified === true)
+        f.identifier === 'work_authorization_india'
     );
     const isIndiaCitizen = !!authFact;
 
@@ -690,70 +685,44 @@ export function eligibilityCheck(job, candidateFacts = null, options = {}) {
     });
 
     // ── Gate 3: Experience & Seniority ─────────────────────────────────────
-    // Candidate actual experience: ~7 months (0.58 years) across verified employment
+    const experienceRequirement = extractExperienceRequirement(job.description || '', job.title || '');
+    const { value: experienceMonths, evidence: expFactIds } = thresholds.experience;
+    const { minYears, isSeniorTitle, isPreferred } = experienceRequirement;
     let expOutcome = 'PASS';
-    let expReason = 'Candidate experience matches junior / early-career level (~7 months)';
+    let expReason = 'Posting states no mandatory minimum experience';
 
-    const isSeniorTitle = /\b(sr\.?|senior|staff|principal|lead|director|vp|head of)\b/i.test(job.title || '') ||
-        /\b(?:engineer|sde|developer|architect)\s*(?:-|\s)?(?:ii|iii|iv|2|3|4)\b/i.test(job.title || '');
-
-    const plainDesc = (job.description || '')
-        .replace(/&lt;\/(?:li|p|div|h\d)&gt;|<\/(?:li|p|div|h\d)>|<br\s*\/?>|&lt;br\s*\/?&gt;/gi, '. ')
-        .replace(/&lt;[^&]*?&gt;|<[^>]+>/g, ' ')
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .replace(/–/g, '-')
-        .trim()
-        .toLowerCase();
-    const expSearchText = `${(job.title || '').toLowerCase()}. ${plainDesc}`.trim();
-
-    const expMatch = expSearchText.match(/(?:experience\s*[:\s]+(?:of\s+)?(\d+)\s*(?:-|to|\+)?\s*(?:\d+)?\s*\+?\s*years?|(\d+)\s*(?:-|to|\+)?\s*(?:\d+)?\s*\+?\s*years?(?:\s+(?:of|in))?\s+(?:(?:relevant|professional|full[- ]?time|software|industry|work|full[- ]?stack|backend|frontend|engineering|development|hands-on|building)\s+)*(?:experience|engineering|systems|applications|software)?)/i) ||
-        expSearchText.match(/(?:minimum|at least)\s*(\d+)\s*\+?\s*years?/i) ||
-        expSearchText.match(/(\d+)\s*\+\s*years?/i);
-
-    let expWindow = '';
-    if (expMatch) {
-        const startBound = Math.max(0, expSearchText.lastIndexOf('.', expMatch.index) + 1);
-        const nextDot = expSearchText.indexOf('.', expMatch.index + expMatch[0].length);
-        const endBound = nextDot === -1 ? expSearchText.length : nextDot;
-        expWindow = expSearchText.slice(startBound, endBound);
-    }
-    const isPreferredOnly = expSearchText.includes('freshers welcome') ||
-        expSearchText.includes('open to fresh') ||
-        expWindow.includes('preferred but not required') ||
-        expWindow.includes('is a plus') ||
-        expWindow.includes('nice to have');
-
-    if (isSeniorTitle) {
-        expOutcome = 'FAIL';
-        expReason = 'Senior/Level-II+/Lead/Staff/Principal role exceeds early-career seniority profile (~7 months experience)';
-    } else if (expMatch && !isPreferredOnly) {
-        const requiredYears = parseInt(expMatch[1] || expMatch[2], 10);
-        if (requiredYears >= 3) {
-            expOutcome = 'FAIL';
-            expReason = `Job requires mandatory minimum of ${requiredYears}+ years experience; candidate has ~7 months verified employment`;
-        } else if (requiredYears >= 2) {
+    if (isSeniorTitle && (minYears === null || isPreferred)) {
+        // Keep the senior-title screening policy separate from the posting's stated minimum.
+        const belowSeniorThreshold = experienceMonths !== null && experienceMonths < 36;
+        expOutcome = belowSeniorThreshold ? 'FAIL' : 'UNKNOWN';
+        expReason = belowSeniorThreshold
+            ? `Verified total of ${experienceMonths} months is below the senior-title screening threshold of 36 months.`
+            : 'Senior role has no explicit mandatory experience minimum. Confirm seniority alignment.';
+    } else if (minYears > 0 && !isPreferred) {
+        const requiredMonths = minYears * 12;
+        if (experienceMonths === null) {
             expOutcome = 'UNKNOWN';
-            expReason = `Job states ${requiredYears}+ years experience; candidate has ~7 months (reviewable gap)`;
+            expReason = 'Verified total experience is required to assess the stated minimum.';
+        } else if (experienceMonths < requiredMonths) {
+            expOutcome = 'FAIL';
+            expReason = `Posting requires at least ${requiredMonths} months. Verified total is ${experienceMonths} months.`;
         } else {
-            expOutcome = 'PASS';
-            expReason = `Job states ${requiredYears} year(s) experience; candidate verified employment satisfies early-career threshold`;
+            expReason = `Verified total of ${experienceMonths} months meets the stated ${requiredMonths}-month minimum.`;
         }
     }
 
-    const expFactIds = facts.filter(f => f.category === 'experience').map(f => f.id);
     gates.push({
         gate: 'experience_seniority',
         outcome: expOutcome,
         requirement: 'Experience and seniority alignment',
-        candidateEvidence: expFactIds.length > 0 ? expFactIds : ['candidate_experience'],
+        candidateEvidence: expFactIds,
         reason: expReason
     });
 
     // ── Gate 4: Graduation & Education ────────────────────────────────────
     const eduFact = facts.find(f => f.category === 'education');
     let eduOutcome = 'PASS';
-    let eduReason = eduFact ? `Candidate education: ${eduFact.value}` : 'Candidate completed technical degree';
+    let eduReason = eduFact ? `Candidate education: ${eduFact.value}` : 'No verified education fact recorded';
 
     if (jobText.includes('phd required') || jobText.includes('master\'s degree required') || jobText.includes('ph.d. required')) {
         eduOutcome = 'FAIL';
@@ -764,44 +733,42 @@ export function eligibilityCheck(job, candidateFacts = null, options = {}) {
         gate: 'education',
         outcome: eduOutcome,
         requirement: 'Degree and graduation status requirement',
-        candidateEvidence: eduFact ? [eduFact.id] : ['candidate_education'],
+        candidateEvidence: eduFact?.id ? [eduFact.id] : [],
         reason: eduReason
     });
 
     // ── Gate 5: Employment Type ───────────────────────────────────────────
     let empOutcome = 'PASS';
-    let empReason = 'Candidate is open to full-time, contract, and high-impact internships';
+    let empReason = 'No conflicting employment commitment identified';
     gates.push({
         gate: 'employment_type',
         outcome: empOutcome,
         requirement: 'Employment commitment compatibility',
-        candidateEvidence: expFactIds.length > 0 ? expFactIds : ['candidate_employment'],
+        candidateEvidence: [],
         reason: empReason
     });
 
     // ── Gate 6: Compensation Floor ────────────────────────────────────────
-    const compNorm = normalizeCompensation(job.description || '', null);
-    let compOutcome = 'PASS';
-    let compReason = 'Compensation is acceptable or unstated';
-
-    if (compNorm.maxLpa !== null) {
-        if (compNorm.maxLpa < 4.0) {
-            compOutcome = 'FAIL';
-            compReason = `Stated maximum compensation (₹${compNorm.maxLpa} LPA) is strictly below candidate floor of ₹4 LPA`;
-        } else {
-            compOutcome = 'PASS';
-            compReason = `Stated compensation (up to ₹${compNorm.maxLpa} LPA) satisfies candidate minimum of ₹4 LPA`;
-        }
-    } else {
-        compOutcome = 'UNKNOWN';
-        compReason = 'Compensation is unstated in job description (non-blocking)';
+    const compNorm = normalizeCompensation(job.description || '');
+    const { value: minimumLpa, evidence: compensationEvidence } = thresholds.compensation;
+    const hasForeignAmount = /(?:\$|\bUSD\b|\bEUR\b|\bGBP\b|\u20ac|\u00a3)\s*\d/i.test(job.description || '');
+    const compensationUnstated = compNorm.maxLpa === null && !hasForeignAmount;
+    let compOutcome = 'UNKNOWN';
+    let compReason = 'Posting states no comparable compensation';
+    if (compNorm.maxLpa !== null && minimumLpa !== null) {
+        compOutcome = compNorm.maxLpa < minimumLpa ? 'FAIL' : 'PASS';
+        compReason = `Posting maximum: ${compNorm.maxLpa} LPA. Candidate minimum: ${minimumLpa} LPA.`;
+    } else if (!compensationUnstated) {
+        compReason = compNorm.maxLpa === null
+            ? 'Confirm compensation in a comparable currency.'
+            : 'Candidate minimum compensation is unavailable.';
     }
 
     gates.push({
         gate: 'compensation',
         outcome: compOutcome,
-        requirement: 'Compensation satisfies candidate minimum floor of ₹4 LPA',
-        candidateEvidence: [],
+        requirement: 'Stated compensation meets the configured candidate minimum',
+        candidateEvidence: compensationEvidence,
         reason: compReason
     });
 
@@ -834,7 +801,7 @@ export function eligibilityCheck(job, candidateFacts = null, options = {}) {
         overall = 'FAIL';
     } else if (unknownGates.length > 0) {
         // If the only unknown is unstated compensation, it is non-blocking PASS
-        if (unknownGates.length === 1 && unknownGates[0] === 'compensation') {
+        if (unknownGates.length === 1 && unknownGates[0] === 'compensation' && compensationUnstated) {
             overall = 'PASS';
         } else {
             overall = 'UNKNOWN';
@@ -964,7 +931,7 @@ const TECHNICAL_SKILL_CATALOG = [
  * Tier 3: Fact-grounded technical matching
  */
 export function factGroundedMatch(job, candidateFacts = null, evidenceRecords = null, options = {}) {
-    const facts = candidateFacts || getCandidateFacts();
+    const facts = (candidateFacts ?? getCandidateFacts()).filter(isVerifiedFact);
     const factIdSet = new Set(facts.map(f => f.id));
 
     const text = `${job.title || ''} ${job.description || ''}`.toLowerCase();
@@ -991,7 +958,10 @@ export function factGroundedMatch(job, candidateFacts = null, evidenceRecords = 
 
             if (hasFact) {
                 matchedFactIds.add(skill.factId);
-                for (const evId of skill.evidenceIds) matchedEvidenceIds.add(evId);
+                const evidence = (evidenceRecords ?? getEvidenceForFact(skill.factId))
+                    .filter(item => item.fact_id === skill.factId && isVerifiedFact(item));
+                const evidenceIds = evidence.map(item => item.id);
+                for (const id of evidenceIds) matchedEvidenceIds.add(id);
 
                 matches.push({
                     requirement: skill.key,

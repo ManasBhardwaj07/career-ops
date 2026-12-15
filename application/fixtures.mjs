@@ -804,59 +804,31 @@ export function isSyntheticApplication(appOrId) {
     }
 
     const jobId = typeof appOrId === 'object' ? appOrId?.job_id : null;
-    if (jobId && (
-        jobId.startsWith('job_fixture_') ||
-        jobId.startsWith('job_submit_mock_') ||
-        jobId.startsWith('job_e2e_full_') ||
-        jobId.startsWith('job_test_') ||
-        jobId.startsWith('job_real_swe_') ||
-        jobId.startsWith('job_non_resumable_')
-    )) {
-        return true;
-    }
-
-    return false;
+    return Boolean(jobId && SYNTHETIC_JOB_ID_PREFIXES.some(prefix => jobId.startsWith(prefix)));
 }
+
+const SYNTHETIC_JOB_ID_PREFIXES = Object.freeze([
+    'job_fixture_',
+    'job_submit_mock_',
+    'job_e2e_full_',
+    'job_test_',
+    'job_real_swe_',
+    'job_non_resumable_',
+    'job_t14_',
+    ...Array.from({ length: 8 }, (_, index) => 'job_case' + (index + 1) + '_')
+]);
 
 const quotedHistoricalIds = HISTORICAL_SYNTHETIC_FIXTURE_ID_LIST.map(id => `'${id}'`).join(', ');
 
 /**
- * Shared SQL predicate to exclude synthetic test fixtures from operational metrics.
- *
- * Uses escaped underscores ('app\_test\_%' ESCAPE '\') so SQLite does not treat
- * the underscore as a single-character wildcard.
- *
- * Operates purely on application ID (a.id) without touching company_id or company names.
+ * Shared SQLite predicate for operational applications. GLOB treats underscores
+ * literally and matches case the same way as the JavaScript prefix checks.
  */
-export const OPERATIONAL_APPLICATION_FILTER_SQL = `
-    (
-        a.id NOT LIKE 'app\\_test\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_crash\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_fixture\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_m3e\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_live\\_dryrun\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_fk\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_inact\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_auth\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_audit\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_pkt\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_ans\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_res\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_pre\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_uncert\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_recon\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_blind\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_applied\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_exp\\_fail\\_%' ESCAPE '\\'
-        AND a.id NOT LIKE 'app\\_confirmed\\_%' ESCAPE '\\'
-        AND a.id NOT IN (${quotedHistoricalIds})
-        AND (a.job_id IS NULL OR (
-            a.job_id NOT LIKE 'job\\_fixture\\_%' ESCAPE '\\'
-            AND a.job_id NOT LIKE 'job\\_submit\\_mock\\_%' ESCAPE '\\'
-            AND a.job_id NOT LIKE 'job\\_e2e\\_full\\_%' ESCAPE '\\'
-            AND a.job_id NOT LIKE 'job\\_test\\_%' ESCAPE '\\'
-            AND a.job_id NOT LIKE 'job\\_real\\_swe\\_%' ESCAPE '\\'
-            AND a.job_id NOT LIKE 'job\\_non\\_resumable\\_%' ESCAPE '\\'
-        ))
-    )
-`.trim();
+export const OPERATIONAL_APPLICATION_FILTER_SQL = (
+    SYNTHETIC_ID_PREFIXES.map(prefix => "a.id NOT GLOB '" + prefix + "*'")
+        .concat(
+            "a.id NOT IN (" + quotedHistoricalIds + ")",
+            SYNTHETIC_JOB_ID_PREFIXES.map(prefix => "COALESCE(a.job_id, '') NOT GLOB '" + prefix + "*'")
+        )
+        .join(' AND ')
+);

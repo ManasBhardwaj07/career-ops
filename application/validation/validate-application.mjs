@@ -13,14 +13,28 @@
  */
 export async function validateApplication(page, {
     mappedFields = [],
+    fillResult = null,
     resumeAttached = false,
     adapter = null
 } = {}) {
     const errors = [];
     const warnings = [];
+    for (const result of fillResult?.results ?? []) {
+        if (!result.success) errors.push(`Could not verify the answer at ${result.selector || result.classification}`);
+    }
 
-    // 1. Check required fields
+    // 1. Check required fields and resume attachment
+    let hasResumeField = false;
     for (const field of mappedFields) {
+        const isResumeUpload = field.classification === 'resume' || (field.type === 'file' && field.classification !== 'cover_letter');
+        if (isResumeUpload) {
+            hasResumeField = true;
+            if (!resumeAttached) {
+                errors.push(`Resume file upload (${field.label || field.name || 'Resume'}) is present on the form but no resume was attached`);
+                continue;
+            }
+        }
+
         if (field.required) {
             if (field.type === 'file') {
                 if (!resumeAttached) {

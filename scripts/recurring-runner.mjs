@@ -369,6 +369,18 @@ export async function runRecurringCycle({
             alerts.push(`Status sync issue: ${syncResult.error || 'Timed out'}`);
         }
 
+        // Stage 5: Threshold-based Artifact Retention Cleanup (non-fatal)
+        try {
+            const { cleanupArtifacts } = await import('./cleanup-artifacts.mjs');
+            const retention = cleanupArtifacts({ days: 7, maxBackups: 2, maxOutputMb: 250, apply: !dryRun, db });
+            report.stages.cleanup = { success: true, removed: retention.removed, reclaimedBytes: retention.reclaimedBytes };
+            if (retention.removed > 0) {
+                logger(`[Runner] Retention cleanup removed ${retention.removed} stale artifacts (${Math.round(retention.reclaimedBytes / 1024)} KB)`);
+            }
+        } catch (cleanupErr) {
+            report.stages.cleanup = { success: false, error: cleanupErr.message };
+        }
+
         // Inspect final database counts for summary (excluding synthetic test fixtures)
         const queueStats = inspectQueue({ dbInstance: db });
         const readyCount = db.prepare(`SELECT count(*) as c FROM applications a WHERE a.state = 'READY_FOR_REVIEW' AND ${OPERATIONAL_APPLICATION_FILTER_SQL}`).get()?.c || 0;

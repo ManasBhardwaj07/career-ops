@@ -198,7 +198,10 @@ await asyncTest('Egress proxy blocks metadata IP connection attempts via CONNECT
                 method: 'CONNECT',
                 path: '169.254.169.254:80'
             });
-            req.on('connect', () => res(false));
+            req.on('connect', (response, socket) => {
+                socket.destroy();
+                res(response.statusCode === 403);
+            });
             req.on('response', (response) => {
                 res(response.statusCode === 403);
             });
@@ -276,7 +279,7 @@ test('classifyField flags Sensitive / Legal fields (Work Auth, Visa, Salary, EEO
     assert.strictEqual(visa.isSensitive, true);
 
     const salary = classifyField({ label: 'Desired Salary / Compensation Expectation' });
-    assert.strictEqual(salary.classification, FIELD_CLASSIFICATIONS.SALARY);
+    assert.strictEqual(salary.classification, FIELD_CLASSIFICATIONS.EXPECTED_CTC);
     assert.strictEqual(salary.isSensitive, true);
 
     const eeo = classifyField({ label: 'Gender Identification' });
@@ -298,11 +301,11 @@ test('mapFieldsToCandidateData populates verified identity and contact facts', (
 
     const mapping = mapFieldsToCandidateData(fields, {
         candidateFacts: [
-            { identifier: 'first_name', value: 'Jordan' },
-            { identifier: 'last_name', value: 'Lee' },
-            { identifier: 'contact-email', value: 'jordan.synthetic@example.test' },
-            { identifier: 'contact-phone', value: '+00-0000000000' },
-            { identifier: 'link-linkedin', value: 'https://linkedin.com/in/jordan-lee' }
+            { identifier: 'first_name', value: 'Jordan', verified: 1 },
+            { identifier: 'last_name', value: 'Lee', verified: 1 },
+            { identifier: 'contact-email', value: 'jordan.synthetic@example.test', verified: 1 },
+            { identifier: 'contact-phone', value: '+00-0000000000', verified: 1 },
+            { identifier: 'link-linkedin', value: 'https://linkedin.com/in/jordan-lee', verified: 1 }
         ],
         resumePath: 'C:\\path\\to\\resume.pdf'
     });
@@ -320,7 +323,7 @@ test('mapFieldsToCandidateData populates verified identity and contact facts', (
 test('mapFieldsToCandidateData gates unconfirmed sensitive questions to needs_user_input', () => {
     const fields = [
         { classification: FIELD_CLASSIFICATIONS.FIRST_NAME, required: true },
-        { classification: FIELD_CLASSIFICATIONS.WORK_AUTHORIZATION, label: 'Work Authorization', isSensitive: true, required: true }
+        { classification: FIELD_CLASSIFICATIONS.WORK_AUTHORIZATION, label: 'Are you legally authorized to work in the United States?', isSensitive: true, required: true }
     ];
 
     const mapping = mapFieldsToCandidateData(fields, {
@@ -839,10 +842,9 @@ await asyncTest('Controlled application workflow on local fixture portal', async
     await adapter.fill(page, mapped);
 
     // Attach resume
-    const resumePath = getResumeVersion(workflowApp?.resume_version_id)?.file_path;
-    if (resumePath && existsSync(resumePath)) {
-        await attachResume(page, { pdfPath: resumePath });
-    }
+    const resumeVersion = getResumeVersion(workflowApp?.resume_version_id);
+    assert.ok(resumeVersion && existsSync(resumeVersion.file_path));
+    assert.equal((await attachResume(page, { resumeVersion })).success, true);
 
     const appRecord = getApplication(workflowResult.applicationId);
     const submitResult = await submitApplication(page, {

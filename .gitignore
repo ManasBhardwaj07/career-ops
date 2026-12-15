@@ -59,6 +59,9 @@ data/runs/
 data/tectonic_cache/
 data/sessions/
 data/vault/
+data/browser_profile/
+data/edge_cdp_profile/
+debug.log
 .runner.lock
 data/*.lock
 data/**/*.lock

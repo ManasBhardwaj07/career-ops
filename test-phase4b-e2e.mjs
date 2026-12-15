@@ -51,6 +51,7 @@ mkdirSync(TEST_BROWSER_DIR, { recursive: true });
 
 // Bind process database path
 const CANONICAL_DB_PATH = resolve(__dirname, 'data/job_agent.db');
+process.env.CAREER_OPS_TEST = '1';
 process.env.JOB_AGENT_DB_PATH = TEST_DB_PATH;
 
 // Import database, migrations, and repository modules
@@ -82,20 +83,20 @@ const {
     RECRUITMENT_OUTCOMES
 } = await import('./db/repo.mjs');
 
-import { verifyJobBatch, isJobVerifiedActive } from './verification/verify-jobs.mjs';
-import { evaluateJob } from './matching/scheduler.mjs';
-import { generateResume } from './resume/generate-resume.mjs';
-import { validatePdf, extractTextFromPdf } from './resume/validate-pdf.mjs';
-import { runApplicationWorkflow, resumeApplicationWorkflow } from './application/apply.mjs';
-import { canProceedToSubmit, computeApplicationPayloadDigest } from './application/submission/policy.mjs';
-import { submitApplication } from './application/submission/submit.mjs';
-import { getAdapterForPortal } from './application/adapters/index.mjs';
-import { PORTAL_TYPES } from './application/detection/detect-portal.mjs';
-import {
+const { verifyJobBatch, isJobVerifiedActive } = await import('./verification/verify-jobs.mjs');
+const { evaluateJob } = await import('./matching/scheduler.mjs');
+const { generateResume } = await import('./resume/generate-resume.mjs');
+const { validatePdf, extractTextFromPdf } = await import('./resume/validate-pdf.mjs');
+const { runApplicationWorkflow, resumeApplicationWorkflow } = await import('./application/apply.mjs');
+const { canProceedToSubmit, computeApplicationPayloadDigest } = await import('./application/submission/policy.mjs');
+const { submitApplication } = await import('./application/submission/submit.mjs');
+const { getAdapterForPortal } = await import('./application/adapters/index.mjs');
+const { PORTAL_TYPES } = await import('./application/detection/detect-portal.mjs');
+const {
     reconcileSubmissionOutcome,
     recoverInterruptedSubmissions
-} from './application/submission/reconcile-outcome.mjs';
-import { exportApplicationsMarkdown } from './tracking/export-tracker.mjs';
+} = await import('./application/submission/reconcile-outcome.mjs');
+const { exportApplicationsMarkdown } = await import('./tracking/export-tracker.mjs');
 
 let passed = 0;
 let failed = 0;

@@ -217,13 +217,11 @@ await runTestCase('Case 5: Worker batch processes enqueued NOT_STARTED apps up t
     const uid = Date.now();
     const companyId = `comp_c5_${uid}`;
     upsertCompany({ id: companyId, name: `C5 Corp ${uid}`, domain: `c5-${uid}.com` });
-    const existingPdf = resolve(process.cwd(), 'output', 'resumes', 'jordan-lee-backend.pdf');
 
     // Insert 3 test jobs and 3 NOT_STARTED applications
     for (let i = 1; i <= 3; i++) {
         const jobId = `job_c5_${uid}_${i}`;
         const appId = `app_c5_${uid}_${i}`;
-        const resumeVerId = `rv_c5_${uid}_${i}`;
 
         upsertJobPosting({
             id: jobId,
@@ -245,14 +243,9 @@ await runTestCase('Case 5: Worker batch processes enqueued NOT_STARTED apps up t
         });
 
         db.prepare(`
-            INSERT INTO resume_versions (id, job_id, format, file_path, tailored, created_at)
-            VALUES (?, ?, 'pdf', ?, 1, CURRENT_TIMESTAMP)
-        `).run(resumeVerId, jobId, existingPdf);
-
-        db.prepare(`
-            INSERT INTO applications (id, job_id, company_id, resume_version_id, state, score, created_at)
-            VALUES (?, ?, ?, ?, 'NOT_STARTED', ?, CURRENT_TIMESTAMP)
-        `).run(appId, jobId, companyId, resumeVerId, 0.85 + (i * 0.02));
+            INSERT INTO applications (id, job_id, company_id, state, score, created_at)
+            VALUES (?, ?, ?, 'NOT_STARTED', ?, CURRENT_TIMESTAMP)
+        `).run(appId, jobId, companyId, 0.85 + (i * 0.02));
     }
 
     const { runWorkerBatch } = await import('./application/worker.mjs');
@@ -273,11 +266,9 @@ await runTestCase('Case 6: Human checkpoint pauses apps at READY_FOR_REVIEW / NE
     const uid = Date.now() + 1;
     const companyId = `comp_c6_${uid}`;
     upsertCompany({ id: companyId, name: `C6 Corp ${uid}`, domain: `c6-${uid}.com` });
-    const existingPdf = resolve(process.cwd(), 'output', 'resumes', 'jordan-lee-backend.pdf');
 
     const jobId = `job_c6_${uid}`;
     const appId = `app_c6_${uid}`;
-    const resumeVerId = `rv_c6_${uid}`;
 
     upsertJobPosting({
         id: jobId,
@@ -299,14 +290,9 @@ await runTestCase('Case 6: Human checkpoint pauses apps at READY_FOR_REVIEW / NE
     });
 
     db.prepare(`
-        INSERT INTO resume_versions (id, job_id, format, file_path, tailored, created_at)
-        VALUES (?, ?, 'pdf', ?, 1, CURRENT_TIMESTAMP)
-    `).run(resumeVerId, jobId, existingPdf);
-
-    db.prepare(`
-        INSERT INTO applications (id, job_id, company_id, resume_version_id, state, score, created_at)
-        VALUES (?, ?, ?, ?, 'NOT_STARTED', 0.88, CURRENT_TIMESTAMP)
-    `).run(appId, jobId, companyId, resumeVerId);
+        INSERT INTO applications (id, job_id, company_id, state, score, created_at)
+        VALUES (?, ?, ?, 'NOT_STARTED', 0.88, CURRENT_TIMESTAMP)
+    `).run(appId, jobId, companyId);
 
     const { runWorkerBatch } = await import('./application/worker.mjs');
     await runWorkerBatch({

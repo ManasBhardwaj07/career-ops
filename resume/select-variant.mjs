@@ -6,7 +6,8 @@
  * tailored bullet selection is justified based on job requirements and verified evidence.
  */
 
-import { getLatestResumeVersionForJob, getResumeVersionsByVariant } from '../db/repo.mjs';
+import { existsSync } from 'node:fs';
+import { getResumeVersionsForJob, getResumeVersionsByVariant } from '../db/repo.mjs';
 
 export const RESUME_VARIANTS = {
     GENERAL: 'general',
@@ -99,7 +100,9 @@ export function checkResumeReuse(jobId = null, variantLabel = RESUME_VARIANTS.GE
 
     // Check 1: Exact job match
     if (jobId) {
-        const existingForJob = getLatestResumeVersionForJob(jobId);
+        const existingForJob = getResumeVersionsForJob(jobId).find(version =>
+            version.file_path && existsSync(version.file_path)
+        );
         if (existingForJob) {
             return {
                 reuse: true,
@@ -115,7 +118,7 @@ export function checkResumeReuse(jobId = null, variantLabel = RESUME_VARIANTS.GE
 
     // Check 2: Matching master variant exists (when no specific jobId requested)
     const existingVariants = getResumeVersionsByVariant(variantLabel);
-    const masterVariant = existingVariants.find(v => !v.job_id);
+    const masterVariant = existingVariants.find(v => !v.job_id && v.file_path && existsSync(v.file_path));
     if (masterVariant) {
         return {
             reuse: true,
@@ -128,4 +131,14 @@ export function checkResumeReuse(jobId = null, variantLabel = RESUME_VARIANTS.GE
         reuse: false,
         reason: 'No matching reusable resume version found; generation required'
     };
+}
+
+export function getResumeCacheCandidates(variantLabel, cacheKey) {
+    return getResumeVersionsByVariant(variantLabel).filter(version => {
+        try {
+            return JSON.parse(version.tailoring_facts_json || '{}').cache_key === cacheKey;
+        } catch {
+            return false;
+        }
+    });
 }

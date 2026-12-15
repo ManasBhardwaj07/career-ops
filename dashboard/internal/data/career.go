@@ -480,6 +480,8 @@ func NormalizeStatus(raw string) string {
 	}
 
 	switch {
+	case s == "ready for review" || s == "ready_for_review":
+		return "ready_for_review"
 	// Most restrictive first — accepts both English and Spanish
 	case strings.Contains(s, "no aplicar") || strings.Contains(s, "no_aplicar") || s == "skip" || strings.Contains(s, "geo blocker"):
 		return "skip"
@@ -600,7 +602,7 @@ func StatusPriority(status string) int {
 		return 2
 	case "applied":
 		return 3
-	case "evaluated":
+	case "ready_for_review", "evaluated":
 		return 4
 	case "skip":
 		return 5

@@ -14,6 +14,7 @@
  *   - Zero Fabrication (R16): missing skills are NEVER claimed without verified evidence
  */
 
+import { candidateThresholds } from '../config/candidate-profile.mjs';
 import { CANDIDATE_SKILL_REGISTRY, SKILL_CLASSIFICATIONS, findSkill } from './evidence-model.mjs';
 
 export const REQUIREMENT_TIERS = Object.freeze({
@@ -112,7 +113,7 @@ export function extractExperienceRequirement(fullText = '', title = '') {
         };
     }
 
-    const minYears = isSeniorTitle ? Math.max(match ? parseInt(match[1], 10) : 3, 3) : (match ? parseInt(match[1], 10) : null);
+    const minYears = match ? parseInt(match[1], 10) : (isFresher ? 0 : null);
     const maxYears = match && match[2] ? parseInt(match[2], 10) : minYears;
 
     let isPreferred = isFresher;
@@ -144,7 +145,7 @@ export function extractExperienceRequirement(fullText = '', title = '') {
 /**
  * Analyzes a job posting across all 6 requirement tiers.
  */
-export function analyzeJobRequirements(job) {
+export function analyzeJobRequirements(job, { experienceMonths = candidateThresholds().experience.value } = {}) {
     if (!job) {
         return {
             hardKnockouts: [],
@@ -174,23 +175,13 @@ export function analyzeJobRequirements(job) {
         });
     }
 
-    // Senior / Staff / Principal & Mandatory Minimum Experience Check
-    // Candidate actual experience: ~7 months (0.58 years) across verified employment
     const experienceAnalysis = extractExperienceRequirement(desc, job.title);
-
-    if (experienceAnalysis.isSeniorTitle) {
+    const { minYears, isPreferred } = experienceAnalysis;
+    if (experienceMonths !== null && minYears >= 3 && !isPreferred && minYears * 12 > experienceMonths) {
         hardKnockouts.push({
             gate: 'seniority_threshold',
-            reason: `Role seniority (${job.title}) exceeds candidate early-career profile (~7 months experience).`
+            reason: `Posting requires ${minYears * 12} months. Verified total is ${experienceMonths} months.`
         });
-    } else if (experienceAnalysis.minYears !== null && !experienceAnalysis.isPreferred) {
-        // Mandatory minimum experience requirement: 3+ years is a hard knockout for ~7 months
-        if (experienceAnalysis.minYears >= 3) {
-            hardKnockouts.push({
-                gate: 'seniority_threshold',
-                reason: `Job requires mandatory minimum of ${experienceAnalysis.minYears}+ years experience; candidate early-career profile has ~7 months verified employment.`
-            });
-        }
     }
 
     // Explicit advanced degree knockout
@@ -279,7 +270,8 @@ export function analyzeJobRequirements(job) {
  * Calculates flexible job-fit score and determines application strategy.
  */
 export function evaluateFlexibleJobFit(job, options = {}) {
-    const analysis = analyzeJobRequirements(job);
+    const experienceMonths = candidateThresholds(options.candidateFacts).experience.value;
+    const analysis = analyzeJobRequirements(job, { experienceMonths });
 
     // 1. Hard Eligibility Knockout Check
     if (analysis.hardKnockouts.length > 0) {
@@ -338,18 +330,29 @@ export function evaluateFlexibleJobFit(job, options = {}) {
     let retained = false;
 
     const exp = analysis.experienceAnalysis || {};
-    const hasExpGap = exp.minYears !== null && exp.minYears >= 1 && !exp.isFresher;
-    const isPreferredHighExp = exp.minYears !== null && exp.minYears >= 3 && exp.isPreferred;
+    const hasExpGap = exp.minYears > 0 && !exp.isFresher &&
+        experienceMonths !== null && exp.minYears * 12 > experienceMonths;
+    const experienceNeedsReview = (exp.minYears > 0 && !exp.isPreferred && experienceMonths === null) ||
+        (exp.isSeniorTitle && exp.minYears === null);
 
-    if (isPreferredHighExp) {
-        // Preferred 3+ or 5+ years experience: candidate has ~7 months; downgrade from strong fit to low fit
+    if (experienceNeedsReview) {
+        return {
+            eligible: false,
+            matchScore,
+            strategy: APPLICATION_STRATEGIES.APPLY_PARTIAL_FIT,
+            recommendation: 'MANUAL_REVIEW_REQUIRED',
+            analysis,
+            reason: 'Confirm candidate experience or the posting\u2019s seniority requirements.',
+            retained: true
+        };
+    }
+
+    if (hasExpGap && exp.minYears >= 3 && exp.isPreferred) {
         matchScore = Math.min(matchScore, 0.45);
         strategy = APPLICATION_STRATEGIES.DO_NOT_APPLY_LOW_FIT;
         recommendation = 'DO_NOT_APPLY';
         retained = false;
     } else if (hasExpGap) {
-        // 1-2 years experience required vs candidate's ~7 months:
-        // Capped so it can NEVER receive APPLY_STRONG_FIT, but preserves opportunistic partial fit!
         matchScore = Math.min(matchScore, 0.68);
         strategy = APPLICATION_STRATEGIES.APPLY_PARTIAL_FIT;
         recommendation = 'CONSIDER';

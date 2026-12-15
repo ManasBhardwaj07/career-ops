@@ -25,6 +25,7 @@ import {
     RECRUITMENT_OUTCOMES
 } from '../db/repo.mjs';
 import { runApplicationWorkflow, resumeApplicationWorkflow } from './apply.mjs';
+import { createReusableBrowserSession } from './browser/session.mjs';
 import {
     evaluateStandingAuthorization,
     getStandingPolicyConfig,
@@ -533,32 +534,45 @@ export async function runWorkerBatch({
     batchSize = 5,
     standingPolicyOverrides = {},
     options = {},
+    reuseBrowser = true,
     dryRun = false,
     logger = (msg) => console.log(msg)
 } = {}) {
     logger(`[Worker:${workerId}] Starting worker batch (limit: ${batchSize})...`);
     const results = [];
+    // Per-job session settings may define different profiles or egress rules.
+    const sharedSession = reuseBrowser && typeof options !== 'function' && !options.perJob && !options.browserSession
+        ? createReusableBrowserSession({
+            ...options, headless: options.headless !== false, profileDir: options.profileDir || options.sessionDir,
+            enableEgressProxy: Boolean(options.enableEgressProxy), logger
+        })
+        : null;
+    const workflowOptions = sharedSession ? { ...options, browserSession: sharedSession, reuseOpenPage: true } : options;
 
-    for (let i = 0; i < batchSize; i++) {
-        try {
-            const cycle = await runWorkerCycle({
-                workerId,
-                standingPolicyOverrides,
-                options,
-                dryRun,
-                logger
-            });
-            if (!cycle.claimed) break;
-            results.push(cycle);
-        } catch (fatalErr) {
-            logger(`[Worker:${workerId}] Fatal error in cycle loop: ${fatalErr.message}`);
-            results.push({
-                claimed: false,
-                processed: 0,
-                fatalError: fatalErr.message
-            });
-            break;
+    try {
+        for (let i = 0; i < batchSize; i++) {
+            try {
+                const cycle = await runWorkerCycle({
+                    workerId,
+                    standingPolicyOverrides,
+                    options: workflowOptions,
+                    dryRun,
+                    logger
+                });
+                if (!cycle.claimed) break;
+                results.push(cycle);
+            } catch (fatalErr) {
+                logger(`[Worker:${workerId}] Fatal error in cycle loop: ${fatalErr.message}`);
+                results.push({
+                    claimed: false,
+                    processed: 0,
+                    fatalError: fatalErr.message
+                });
+                break;
+            }
         }
+    } finally {
+        await sharedSession?.close();
     }
 
     const succeeded = results.filter(r => r.success && r.status === APPLICATION_STATES.CONFIRMED).length;

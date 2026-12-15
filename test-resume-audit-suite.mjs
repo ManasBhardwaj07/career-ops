@@ -40,149 +40,7 @@ const SYNTHETIC_TEMPLATE_PATH = path.resolve('output/test_audit/synthetic_resume
 fs.mkdirSync(path.dirname(SYNTHETIC_TEMPLATE_PATH), { recursive: true });
 
 
-const SYNTHETIC_TEMPLATE_CONTENT = `%-------------------------
-% Career-Ops Synthetic LaTeX CV Fixture
-% License: MIT
-%------------------------
-
-\\documentclass[letterpaper,11pt]{article}
-\\usepackage{latexsym}
-\\usepackage[empty]{fullpage}
-\\usepackage{titlesec}
-\\usepackage{marvosym}
-\\usepackage[usenames,dvipsnames]{color}
-\\usepackage{verbatim}
-\\usepackage{enumitem}
-\\usepackage[hidelinks]{hyperref}
-\\definecolor{reslink}{RGB}{0,51,102}
-\\usepackage{fancyhdr}
-\\usepackage[english]{babel}
-\\usepackage{tabularx}
-\\usepackage{fontawesome}
-\\usepackage{multicol}
-\\setlength{\\multicolsep}{-3.0pt}
-\\setlength{\\columnsep}{-1pt}
-\\ifdefined\\pdfgentounicode
-  \\input{glyphtounicode}
-  \\pdfgentounicode=1
-\\fi
-\\pagestyle{fancy}
-\\fancyhf{}
-\\fancyfoot{}
-\\renewcommand{\\headrulewidth}{0pt}
-\\renewcommand{\\footrulewidth}{0pt}
-\\addtolength{\\oddsidemargin}{-0.6in}
-\\addtolength{\\evensidemargin}{-0.5in}
-\\addtolength{\\textwidth}{1.19in}
-\\addtolength{\\topmargin}{-.7in}
-\\addtolength{\\textheight}{1.4in}
-\\urlstyle{same}
-\\raggedbottom
-\\raggedright
-\\setlength{\\tabcolsep}{0in}
-\\titleformat{\\section}{
-  \\vspace{-7pt}\\scshape\\raggedright\\large\\bfseries
-}{}{0em}{}[\\color{black}\\titlerule \\vspace{0pt}]
-
-\\newcommand{\\resumeItem}[1]{
-  \\item\\small{
-    {#1 \\vspace{-3pt}}
-  }
-}
-\\newcommand{\\resumeSubheading}[4]{
-  \\vspace{-3pt}\\item
-    \\begin{tabular*}{1.0\\textwidth}[t]{l@{\\extracolsep{\\fill}}r}
-      \\textbf{#1} & \\textbf{\\small #2} \\\\
-      \\textit{\\small#3} & \\textit{\\small #4} \\\\
-    \\end{tabular*}\\vspace{-7pt}
-}
-\\newcommand{\\resumeSubheadingContinue}[2]{
-  \\vspace{-3pt}
-    \\begin{tabular*}{1.0\\textwidth}[t]{l@{\\extracolsep{\\fill}}r}
-      \\textit{\\small#1} & \\textit{\\small #2} \\\\
-    \\end{tabular*}\\vspace{-7pt}
-}
-\\newcommand{\\resumeProjectHeading}[2]{
-  \\vspace{-3pt}\\item
-    \\begin{tabular*}{1.0\\textwidth}[t]{p{0.82\\textwidth}@{\\extracolsep{\\fill}}r}
-      \\small#1 & \\textbf{\\small #2} \\\\
-    \\end{tabular*}\\vspace{-7pt}
-}
-\\newcommand{\\resumeSubItem}[1]{\\resumeItem{#1}\\vspace{0pt}}
-\\renewcommand\\labelitemi{$\\vcenter{\\hbox{\\tiny$\\bullet$}}$}
-\\renewcommand\\labelitemii{$\\vcenter{\\hbox{\\tiny$\\bullet$}}$}
-\\newcommand{\\resumeSubHeadingListStart}{\\begin{itemize}[leftmargin=0.0in, label={}]}
-\\newcommand{\\resumeSubHeadingListEnd}{\\end{itemize}}
-\\newcommand{\\resumeItemListStart}{\\begin{itemize}[leftmargin=0.15in, topsep=0pt, itemsep=0pt, parsep=0pt]}
-\\newcommand{\\resumeItemListEnd}{\\end{itemize}\\vspace{0pt}}
-
-\\begin{document}
-    \\begin{center}
-        {\\Huge\\scshape Jordan Lee}
-        \\\\ \\vspace{2pt} \\textbf{\\large Software Engineer $|$ Full-Stack \\& Backend Systems}
-        \\\\ \\vspace{2pt} \\small +00-0000000000 ~|~
-        \\href{mailto:jordan.synthetic@example.test}{\\raisebox{-0.2\\height}\\faEnvelope\\ \\underline{jordan.synthetic@example.test}} ~|~
-        \\href{https://example.test/profile}{\\raisebox{-0.2\\height}\\faLinkedin\\ \\underline{jordan-lee}} ~|~
-        \\href{https://github.com/example-user}{\\raisebox{-0.2\\height}\\faGithub\\ \\underline{example-user}}
-    \\end{center}
-
-\\section{Professional Summary}
-\\vspace{-4pt}
-\\small{Software Engineer specializing in scalable backend systems and production-grade full-stack architectures. Focused on engineering resilient distributed queue pipelines, secure reverse-proxy infrastructure, and high-concurrency transactional workflows.}
-
-\\section{Technical Skills}
-\\vspace{-7pt}
-\\begin{itemize}[leftmargin=0.15in, label={}]\\small{\\item{
-    \\textbf{Languages}{: JavaScript, TypeScript, Java, C++, SQL} \\\\
-    \\textbf{Backend}{: Node.js, Express.js, REST APIs, BullMQ, WebSocket, Distributed Systems} \\\\
-    \\textbf{Frontend}{: React.js, Next.js, Redux Toolkit, Tailwind CSS, HTML5, CSS3} \\\\
-    \\textbf{Databases}{: PostgreSQL, MongoDB, Redis, Supabase, Prisma ORM} \\\\
-    \\textbf{DevOps \\& QA}{: Docker, AWS EC2/S3, Azure, Git, GitHub Actions, CI/CD, Vitest, Postman}
-}}
-\\end{itemize}
-
-\\section{Professional Experience}
-  \\resumeSubHeadingListStart
-    \\resumeSubheading
-      {Acme Corp}{May 2026 -- Jul 2026}
-      {Software Engineer}{Remote}
-      \\resumeItemListStart
-        \\resumeItem{Shipped automated test-generation system producing 250+ tests across 17 screens.}
-        \\resumeItem{Built mobile UI test-automation framework on self-hosted AWS EC2 GitHub Actions runner.}
-      \\resumeItemListEnd
-
-    \\resumeSubheading
-      {TechCorp}{Dec 2025 -- Mar 2026}
-      {Full Stack Developer Trainee}{Remote}
-      \\resumeItemListStart
-        \\resumeItem{Developed full-stack web applications integrating React frontends with secure REST APIs.}
-        \\resumeItem{Containerized modular microservices using Docker and implemented automated CI/CD deployment pipelines.}
-      \\resumeItemListEnd
-  \\resumeSubHeadingListEnd
-
-\\section{Engineering Projects}
-\\resumeSubHeadingListStart
-    \\resumeProjectHeading
-      {\\textbf{Project Alpha --- Subscription-Based Reward Platform} \\textbar{} {\\scriptsize\\href{https://example.test/alpha-demo}{\\textcolor{reslink}{\\underline{[Live Demo]}}} \\textbar{} \\href{https://github.com/example-user/project-alpha}{\\textcolor{reslink}{\\underline{[Source Code]}}}} \\textbar{} \\emph{React, Vite, Express, PostgreSQL}}{Jan 2026 -- Mar 2026}
-      \\resumeItemListStart
-        \\resumeItem{Built scalable subscription checkout flows with idempotency keys and automated reconciliation.}
-      \\resumeItemListEnd
-    \\resumeProjectHeading
-      {\\textbf{Project Beta --- Multi-Tenant API Gateway} \\textbar{} {\\scriptsize\\href{https://example.test/beta-demo}{\\textcolor{reslink}{\\underline{[Live Demo]}}} \\textbar{} \\href{https://github.com/example-user/project-beta}{\\textcolor{reslink}{\\underline{[Source Code]}}}} \\textbar{} \\emph{TypeScript, Node.js, Express, Redis, PostgreSQL}}{Aug 2026 -- Oct 2026}
-      \\resumeItemListStart
-        \\resumeItem{Built reverse proxy API gateway with rate limiting and monthly quota enforcement.}
-      \\resumeItemListEnd
-\\resumeSubHeadingListEnd
-
-\\section{Education}
-  \\resumeSubHeadingListStart
-    \\resumeSubheading
-      {Synthetic University}{Sep 2022 -- May 2026}
-      {Bachelor of Technology in Computer Science}{Synthetic City}
-  \\resumeSubHeadingListEnd
-
-\\end{document}
-`;
+const SYNTHETIC_TEMPLATE_CONTENT = fs.readFileSync(path.resolve('tests/fixtures/synthetic-resume.tex'), 'utf8');
 
 fs.writeFileSync(SYNTHETIC_TEMPLATE_PATH, SYNTHETIC_TEMPLATE_CONTENT, 'utf8');
 process.env.CAREER_OPS_RESUME_TEX = SYNTHETIC_TEMPLATE_PATH;
@@ -382,7 +240,8 @@ test('Frozen LaTeX template exists and contains valid macros & geometry', () => 
 test('Tailored TeX preserves preamble, macros, and section sequence', () => {
     const { tex } = buildTailoredResumeTex({
         variantLabel: RESUME_VARIANTS.BACKEND,
-        job: { title: 'Backend Engineer', description: 'Node.js, PostgreSQL' }
+        job: { title: 'Backend Engineer', description: 'Node.js, PostgreSQL' },
+        resumePreferences: { show_experience_location: false }
     });
     assert(tex.includes('\\documentclass[letterpaper,11pt]{article}'));
     assert(tex.includes('\\section{Professional Summary}'));
@@ -392,10 +251,22 @@ test('Tailored TeX preserves preamble, macros, and section sequence', () => {
     assert(tex.includes('\\section{Education}'));
 });
 
+test('Tailored headings give dates, tools, and skill labels separate columns or rows', () => {
+    const { tex } = buildTailoredResumeTex({
+        variantLabel: RESUME_VARIANTS.BACKEND,
+        job: { title: 'Backend Engineer', description: 'Node.js, PostgreSQL' }
+    });
+    assert.match(tex, /\\resumeProjectHeading\}\[2\]\{\\item\\careerOpsDatedRow\{#1\}\{#2\}\}/);
+    assert.match(tex, /\\careerOpsDatedRow\{\\textbf\{#1 --- #3\}\}\{#2\}/);
+    assert.match(tex, /Languages: & [^\n]+/);
+    const stacks = tex.match(/^\s*\{\\small\\itshape [^\r\n]+ \/ [^\r\n]+\\par\}$/gm);
+    assert.equal(stacks?.length, 3);
+});
+
 // ── 2. Test Case A: Full-stack JS/TS ─────────────────────────────────────────
 console.log('\n--- 2. Case A: Full-Stack JS/TS Tailoring ---');
 
-await testAsync('Case A (Full-stack): prioritizes Project Alpha, highlights TS/React/Node, compiles 1-page PDF', async () => {
+await testAsync('Case A (Full-stack): orders selected projects by date, highlights TS/React/Node, compiles 1-page PDF', async () => {
     upsertCompany({ id: 'comp_audit_a', name: 'Audit Comp A' });
     const jobA = {
         id: 'job_audit_case_a',
@@ -418,10 +289,9 @@ await testAsync('Case A (Full-stack): prioritizes Project Alpha, highlights TS/R
     assert.strictEqual(result.onePageBudgetPassed, true, 'Must pass 1-page budget');
     assert.strictEqual(result.pageCount, 1, 'Must be exactly 1 page');
 
-    // Project ordering check: Fullstack starts with Project Alpha
-    assert(result.projectOrder[0].includes('Project Alpha'), 'First project must be Project Alpha');
-    assert(result.projectOrder[1].includes('Project Beta'), 'Second project must be Project Beta');
-    assert(result.projectOrder[2].includes('Project Gamma'), 'Third project must be Project Gamma');
+    assert(result.projectOrder[0].includes('Project Beta'), 'First project must be Project Beta');
+    assert(result.projectOrder[1].includes('Project Gamma'), 'Second project must be Project Gamma');
+    assert(result.projectOrder[2].includes('Project Alpha'), 'Third project must be Project Alpha');
 
     // Skills analysis check
     assert(result.skillsAnalysis.matchedSkills.includes('TypeScript'));
@@ -636,6 +506,19 @@ test('validateGrounding strictly throws AntiFabricationViolationError on fabrica
         () => validateGrounding(['Received PhD in Computer Science from MIT']),
         AntiFabricationViolationError
     );
+});
+
+test('Grounding requires the entire bullet to be supported by verified facts or evidence', () => {
+    const candidateFacts = [{ id: 'fact-test-bullet', verified: 1, value: 'Built an internal queue monitor.' }];
+    const evidence = { fact_id: 'fact-test-bullet', verified: 1, description: 'Added alerts for stalled jobs.' };
+    assert.equal(validateGrounding([candidateFacts[0].value, evidence.description], { candidateFacts, evidenceRecords: [evidence] }), true);
+    for (const unsupported of ['Built an unrelated payroll service.', 'Built an internal queue monitor. Cut costs by 90%.']) {
+        assert.throws(() => validateGrounding([unsupported], { candidateFacts, evidenceRecords: [evidence] }), AntiFabricationViolationError);
+    }
+    assert.throws(() => validateGrounding([evidence.description], {
+        candidateFacts,
+        evidenceRecords: [{ ...evidence, verified: 0 }]
+    }), AntiFabricationViolationError);
 });
 
 // ── 8. Canonical Database Immutability Check ─────────────────────────────────

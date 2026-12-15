@@ -35,6 +35,30 @@ export const DOM_CONFIRMATION_PHRASES = [
     'submission successful'
 ];
 
+export async function hasVisibleCaptcha(page) {
+    if (!page || typeof page.evaluate !== 'function') return false;
+    try {
+        return await page.evaluate(() => {
+            const challenges = document.querySelectorAll('iframe[src*="/recaptcha/"][src*="/bframe"]');
+            return Array.from(challenges).some(frame => {
+                const rect = frame.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0 ||
+                    rect.bottom <= 0 || rect.right <= 0 ||
+                    rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
+                    return false;
+                }
+                for (let element = frame; element; element = element.parentElement) {
+                    const style = getComputedStyle(element);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                }
+                return true;
+            });
+        }) === true;
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Captures post-submission screenshot to output/screenshots
  */
@@ -75,6 +99,19 @@ export async function confirmSubmission(page, adapter, {
     let confirmation = null;
 
     while (Date.now() - startTime < timeoutMs) {
+        if (await hasVisibleCaptcha(page)) {
+            if (logger) logger('[Submission PAUSED] Visible CAPTCHA requires human verification.');
+            const receiptScreenshotPath = await capturePostSubmissionScreenshot(page, {
+                applicationId, isConfirmed: false, outputDir, logger
+            });
+            return {
+                status: 'UNCERTAIN_OUTCOME',
+                blockedBy: 'CAPTCHA',
+                reason: 'The portal displayed a CAPTCHA. Applicant verification is required.',
+                finalUrl: page.url(),
+                receiptScreenshotPath
+            };
+        }
         try {
             // 1. Adapter custom detector (if implemented by specific portal adapter)
             confirmation = adapter ? await adapter.detectConfirmation(page) : null;

@@ -13,6 +13,7 @@ export const FIELD_CLASSIFICATIONS = {
     EMAIL: 'email',
     PHONE: 'phone',
     LOCATION: 'location',
+    COUNTRY: 'country',
     LINKEDIN: 'linkedin',
     GITHUB: 'github',
     PORTFOLIO: 'portfolio',
@@ -25,7 +26,10 @@ export const FIELD_CLASSIFICATIONS = {
     COVER_LETTER: 'cover_letter',
     WORK_AUTHORIZATION: 'work_authorization',
     VISA_SPONSORSHIP: 'visa_sponsorship',
+    RELOCATION: 'relocation',
     SALARY: 'salary',
+    CURRENT_CTC: 'current_ctc',
+    EXPECTED_CTC: 'expected_ctc',
     LEGAL_ATTESTATION: 'legal_attestation',
     EEO_GENDER: 'eeo_gender',
     EEO_RACE: 'eeo_race',
@@ -40,6 +44,8 @@ export const SENSITIVE_CLASSIFICATIONS = [
     FIELD_CLASSIFICATIONS.WORK_AUTHORIZATION,
     FIELD_CLASSIFICATIONS.VISA_SPONSORSHIP,
     FIELD_CLASSIFICATIONS.SALARY,
+    FIELD_CLASSIFICATIONS.CURRENT_CTC,
+    FIELD_CLASSIFICATIONS.EXPECTED_CTC,
     FIELD_CLASSIFICATIONS.LEGAL_ATTESTATION,
     FIELD_CLASSIFICATIONS.EEO_GENDER,
     FIELD_CLASSIFICATIONS.EEO_RACE,
@@ -92,12 +98,36 @@ export function classifyField(rawField) {
     }
 
     if (
+        /\b(?:current|present|last\s*drawn|existing)\s*(?:ctc|salary|compensation|pay)\b/i.test(textToMatch) ||
+        textToMatch.includes('last drawn ctc')
+    ) {
+        return { classification: FIELD_CLASSIFICATIONS.CURRENT_CTC, confidence: 0.95, isSensitive: true };
+    }
+
+    if (
+        /\b(?:expected|desired|target)\s*(?:ctc|salary|compensation|pay)\b/i.test(textToMatch) ||
+        textToMatch.includes('salary expectations') ||
+        textToMatch.includes('compensation expectations')
+    ) {
+        return { classification: FIELD_CLASSIFICATIONS.EXPECTED_CTC, confidence: 0.95, isSensitive: true };
+    }
+
+    if (
         textToMatch.includes('salary') ||
         textToMatch.includes('compensation') ||
         textToMatch.includes('expected pay') ||
-        textToMatch.includes('desired salary')
+        textToMatch.includes('desired salary') ||
+        /\bctc\b/i.test(textToMatch)
     ) {
         return { classification: FIELD_CLASSIFICATIONS.SALARY, confidence: 0.9, isSensitive: true };
+    }
+
+    if (
+        textToMatch.includes('relocat') ||
+        textToMatch.includes('willing to relocate') ||
+        textToMatch.includes('open to relocation')
+    ) {
+        return { classification: FIELD_CLASSIFICATIONS.RELOCATION, confidence: 0.9, isSensitive: false };
     }
 
     if (
@@ -172,12 +202,30 @@ export function classifyField(rawField) {
         return { classification: FIELD_CLASSIFICATIONS.FULL_NAME, confidence: 0.9, isSensitive: false };
     }
 
-    // Total Experience & Seniority Questions
+    // Total Experience & Seniority Questions (exclude tool/skill-specific experience like "Years of experience with React")
+    const isTotalExplicit = /\b(?:total|overall)\s+(?:work\s+)?experience\b/i.test(textToMatch);
+    const isToolSpecificExp = !isTotalExplicit && (
+        /\bexperience\s+(?:with|in|using)\s+(?!a\b|an\b|the\b|similar\b|related\b|comparable\b|relevant\b|software\b|full[- ]?stack\b|backend\b|frontend\b|web\b|engineering\b|development\b)\w+/i.test(textToMatch) ||
+        /\byears\s+of\s+(?!total\b|overall\b|work\b|relevant\b|professional\b|industry\b|software\b|full[- ]?stack\b|backend\b|frontend\b|engineering\b|development\b)\w+\s+experience\b/i.test(textToMatch)
+    );
+
     if (
-        /\b(?:total|years\s+of|work|relevant)?\s*experience\b/i.test(textToMatch) ||
-        /\bhow\s+many\s+years\b/i.test(textToMatch)
+        isTotalExplicit || (
+            !isToolSpecificExp && (
+                /\b(?:total|overall|work|relevant|professional)?\s*(?:years\s+of\s+)?experience\b/i.test(textToMatch) ||
+                /\bhow\s+many\s+years\b/i.test(textToMatch)
+            )
+        )
     ) {
         return { classification: FIELD_CLASSIFICATIONS.TOTAL_EXPERIENCE, confidence: 0.9, isSensitive: false };
+    }
+
+    if (
+        /\bcountry\b/i.test(textToMatch) ||
+        rawField.autocomplete === 'country' ||
+        rawField.autocomplete === 'country-name'
+    ) {
+        return { classification: FIELD_CLASSIFICATIONS.COUNTRY, confidence: 0.9, isSensitive: false };
     }
 
     if (

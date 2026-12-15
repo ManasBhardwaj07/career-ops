@@ -106,7 +106,7 @@ If `modes/_profile.md` is missing, copy from `modes/_profile.template.md` silent
 
 ## Ethical Use — CRITICAL
 
-- **NEVER submit an application without the user reviewing it first.** Fill forms, draft answers, generate PDFs — but always STOP before clicking Submit. The user makes the final call.
+- **NEVER submit an application if any CAPTCHA / "are you a robot" check, MFA, or unanswered required question is present.** Always stop immediately for human intervention when needed; otherwise, submit only after user review or explicit standing approval.
 - **Strongly discourage low-fit applications.** If a score is below 4.0/5, explicitly recommend against applying.
 - **Quality over speed.** A well-targeted application to 5 companies beats a generic blast to 50.
 

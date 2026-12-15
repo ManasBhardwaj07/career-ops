@@ -41,27 +41,17 @@ export function detectInstalledBrowser(preferredBrowser = process.env.CAREER_OPS
         join(process.env.LOCALAPPDATA || '', 'Microsoft\\Edge\\Application\\msedge.exe')
     ];
 
-    const prefersEdge = preferredBrowser && (preferredBrowser.toLowerCase() === 'edge' || preferredBrowser.toLowerCase() === 'msedge');
+    const prefersChrome = preferredBrowser && preferredBrowser.toLowerCase() === 'chrome';
 
-    if (prefersEdge) {
-        for (const p of edgeCandidates) {
+    if (prefersChrome) {
+        for (const p of chromeCandidates) {
             if (p && existsSync(p)) {
                 return {
-                    name: 'msedge',
-                    channel: 'msedge',
+                    name: 'chrome',
+                    channel: 'chrome',
                     executablePath: p
                 };
             }
-        }
-    }
-
-    for (const p of chromeCandidates) {
-        if (p && existsSync(p)) {
-            return {
-                name: 'chrome',
-                channel: 'chrome',
-                executablePath: p
-            };
         }
     }
 
@@ -75,12 +65,42 @@ export function detectInstalledBrowser(preferredBrowser = process.env.CAREER_OPS
         }
     }
 
+    for (const p of chromeCandidates) {
+        if (p && existsSync(p)) {
+            return {
+                name: 'chrome',
+                channel: 'chrome',
+                executablePath: p
+            };
+        }
+    }
+
     return null;
 }
 
 /**
  * Creates and launches a secure, persistent browser session.
  */
+export function createReusableBrowserSession(options = {}) {
+    let session;
+    const getSession = () => {
+        session ??= createBrowserSession(options).catch(error => {
+            session = null;
+            throw error;
+        });
+        return session;
+    };
+    return {
+        getPage: async () => (await getSession()).getPage(),
+        navigate: async (...args) => (await getSession()).navigate(...args),
+        close: async () => {
+            const openSession = session;
+            session = null;
+            if (openSession) await (await openSession).close();
+        }
+    };
+}
+
 export async function createBrowserSession(options = {}) {
     const {
         headless = false,
@@ -90,8 +110,57 @@ export async function createBrowserSession(options = {}) {
         allowAllPublicDomains = true,
         allowedLocalOrigins = [],
         logger = null,
-        viewport = { width: 1280, height: 900 }
+        viewport = { width: 1280, height: 900 },
+        cdpUrl = process.env.CAREER_OPS_CDP_URL ?? (headless ? null : 'http://127.0.0.1:9333')
     } = options;
+
+    // 1. Optional CDP attach to the user's running Edge/Chrome window (no MCP upload limits)
+    const resolvedCdpUrl = cdpUrl === true ? 'http://127.0.0.1:9333' : cdpUrl;
+    if (!headless && resolvedCdpUrl) {
+        try {
+            const cdpBrowser = await chromium.connectOverCDP(resolvedCdpUrl, { timeout: 800 });
+            const cdpContext = cdpBrowser.contexts()[0] || await cdpBrowser.newContext({ viewport });
+            const cdpPage = await cdpContext.newPage();
+            if (logger) logger(`[Session] Attached to running browser via CDP (${resolvedCdpUrl})`);
+
+            const security = await attachBrowserSecurity(cdpContext, {
+                allowedDomains,
+                allowAllPublicDomains,
+                allowedLocalOrigins,
+                logger: (msg) => { if (logger) logger(`[Security] ${msg}`); }
+            });
+
+            const cdpSession = {
+                context: cdpContext,
+                egressProxy: null,
+                security,
+                profileDir,
+                headless: false,
+                browserInfo: {
+                    name: 'cdp',
+                    executablePath: resolvedCdpUrl,
+                    channel: 'cdp',
+                    profileDir,
+                    headless: false
+                },
+                async getPage() {
+                    return cdpPage;
+                },
+                async navigate(url, { waitUntil = 'domcontentloaded', timeout = 30000 } = {}) {
+                    const res = await cdpPage.goto(url, { waitUntil, timeout });
+                    await cdpPage.bringToFront().catch(() => {});
+                    return res;
+                },
+                async close() {
+                    // Detach without closing the user's running Chrome/Edge browser
+                    try { await cdpPage.close(); } catch {}
+                }
+            };
+            return cdpSession;
+        } catch (err) {
+            if (logger) logger(`[Session] CDP attach (${resolvedCdpUrl}) unavailable (${err.message}); falling back to local browser launch`);
+        }
+    }
 
     mkdirSync(profileDir, { recursive: true });
 
@@ -179,7 +248,11 @@ export async function createBrowserSession(options = {}) {
          */
         async navigate(url, { waitUntil = 'domcontentloaded', timeout = 30000 } = {}) {
             const page = await session.getPage();
-            return page.goto(url, { waitUntil, timeout });
+            const res = await page.goto(url, { waitUntil, timeout });
+            if (!headless) {
+                await page.bringToFront().catch(() => {});
+            }
+            return res;
         },
 
         /**

@@ -786,7 +786,9 @@ export function upsertJobPosting(j) {
         status,
         isNew,
         contentChanged,
-        snapshotCreated
+        snapshotCreated,
+        previousHash: existing?.content_hash,
+        contentHash: hash
     };
     result[Symbol.toPrimitive] = () => isNew;
     result.valueOf = () => isNew;
@@ -917,17 +919,25 @@ export function upsertCandidateFact(fact) {
         (id, category, identifier, value, evidence_type, evidence_url, verified, created_at)
         VALUES
         (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(id) DO UPDATE SET
+            category = excluded.category,
+            identifier = excluded.identifier,
+            value = excluded.value,
+            evidence_type = excluded.evidence_type,
+            evidence_url = excluded.evidence_url,
+            verified = excluded.verified
         ON CONFLICT(category, identifier, value) DO UPDATE SET
             evidence_type = excluded.evidence_type,
             evidence_url = excluded.evidence_url,
             verified = excluded.verified
+        RETURNING id
     `);
-    stmt.run(
+    const row = stmt.get(
         fact.id, fact.category, fact.identifier, fact.value,
         fact.evidence_type || 'self-attested', fact.evidence_url || null,
         fact.verified ? 1 : 0
     );
-    return fact.id;
+    return row.id;
 }
 
 export function getCandidateFacts(category = null) {
@@ -1546,20 +1556,16 @@ export function getValidSubmissionAuthorization(applicationId, companyId = null)
 }
 
 export function useSubmissionAuthorization(id) {
-    const db = getDb();
-    const auth = db.prepare('SELECT * FROM submission_authorizations WHERE id = ?').get(id);
-    if (!auth) return false;
-
-    const newUsed = (auth.used_count || 0) + 1;
-    const newStatus = (newUsed >= auth.max_applications) ? 'used' : 'active';
-
-    db.prepare(`
+    const { changes } = getDb().prepare(`
         UPDATE submission_authorizations
-        SET used_count = ?, status = ?
+        SET used_count = used_count + 1,
+            status = CASE WHEN used_count + 1 >= max_applications THEN 'used' ELSE 'active' END
         WHERE id = ?
-    `).run(newUsed, newStatus, id);
-
-    return true;
+          AND status = 'active'
+          AND used_count < max_applications
+          AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+    `).run(id);
+    return changes > 0;
 }
 
 export function getCandidateAnswers() {

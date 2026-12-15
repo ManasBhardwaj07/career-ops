@@ -204,6 +204,32 @@ function getMockGreenhouseHtml(suffix = '') {
 }
 
 // ── Case 1: No auth rejection ──────────────────────────────────────────────
+await asyncTest('Direct staging binds all mapped fields to the authorized submission payload', async () => {
+    const { jobId } = setupTestJob('direct_stage');
+    const htmlContent = getMockGreenhouseHtml().replace(
+        /\s*<div class="field">\s*<label for="years_experience">[\s\S]*?(?=\s*<button type="submit")/,
+        ''
+    );
+    const options = { htmlContent, headless: true, dryRun: true, logger: () => {} };
+    const staged = await runApplicationWorkflow(jobId, options);
+    assert.strictEqual(staged.status, APPLICATION_STATES.READY_FOR_REVIEW);
+
+    const app = getApplication(staged.applicationId);
+    const completed = JSON.parse(app.execution_metadata_json).completedFields;
+    assert(completed.some(field => field.name === 'email' && field.value));
+    assert(completed.some(field => field.name === 'resume' && field.value));
+    createSubmissionAuthorization({
+        application_id: app.id,
+        packet_hash: createHash('sha256').update(readFileSync(app.review_packet_path)).digest('hex'),
+        resume_version_id: app.resume_version_id,
+        payload_digest: computeApplicationPayloadDigest(app)
+    });
+
+    const result = await resumeApplicationWorkflow(app.id, { ...options, submit: true });
+    assert.strictEqual(result.status, 'DRY_RUN_AUTHORIZED');
+    assert.strictEqual(getApplication(app.id).state, APPLICATION_STATES.READY_FOR_REVIEW);
+});
+
 await asyncTest('Case 1: No auth rejection (Application in READY_FOR_REVIEW without authorization cannot be submitted)', async () => {
     const { compId, jobId } = setupTestJob('case1');
     const s = `c1_${Date.now()}`;
@@ -492,13 +518,14 @@ await asyncTest('Case 5: Valid end-to-end submit (CONFIRMED, recruitment_outcome
         // Verify authorization token consumed
         const finalAuth = getSubmissionAuthorization(authId);
         assert.strictEqual(finalAuth.used_count, 1);
+        assert.strictEqual(useSubmissionAuthorization(authId), false);
+        assert.strictEqual(getSubmissionAuthorization(authId).used_count, 1);
 
         // Verify applications.md updated
         const trackerPath = resolve(process.cwd(), 'data', 'applications.md');
-        if (existsSync(trackerPath)) {
-            const trackerContent = readFileSync(trackerPath, 'utf8');
-            assert(trackerContent.includes('Acme case5') || trackerContent.includes('Senior Backend Engineer'), 'Exported applications.md must include submitted company or role');
-        }
+        assert(existsSync(trackerPath), 'Confirmation should refresh the tracker export');
+        const trackerContent = readFileSync(trackerPath, 'utf8');
+        assert(!trackerContent.includes('| Acme case5 |'), 'Synthetic confirmations must stay out of the operational tracker');
     } finally {
         await browser.close();
     }

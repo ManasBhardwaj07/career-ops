@@ -10,7 +10,9 @@
 
 import { createHash } from 'crypto';
 import { readFileSync, existsSync } from 'fs';
+import { createInterface } from 'node:readline/promises';
 import { runApplicationWorkflow, resumeApplicationWorkflow } from './apply.mjs';
+import { createReusableBrowserSession } from './browser/session.mjs';
 import { recordUserAnswer } from './autofill/answer-mapper.mjs';
 import { computeApplicationPayloadDigest } from './submission/policy.mjs';
 import { isSyntheticApplication } from './fixtures.mjs';
@@ -18,6 +20,7 @@ import {
     getApplication,
     getAllApplications,
     createSubmissionAuthorization,
+    getSubmissionAuthorization,
     getValidSubmissionAuthorization,
     APPLICATION_STATES
 } from '../db/repo.mjs';
@@ -40,12 +43,94 @@ function parseArgs(args) {
     return opts;
 }
 
+function authorizeReviewedApplication(appId) {
+    const app = getApplication(appId);
+    if (!app || app.state !== APPLICATION_STATES.READY_FOR_REVIEW) {
+        throw new Error('The application must be ready for review before approval');
+    }
+    if (!app.review_packet_path || !existsSync(app.review_packet_path) || !app.resume_version_id) {
+        throw new Error('Approval requires the reviewed packet and registered résumé');
+    }
+    const packetHash = createHash('sha256').update(readFileSync(app.review_packet_path, 'utf8')).digest('hex');
+    const id = createSubmissionAuthorization({
+        scope: 'single',
+        application_id: appId,
+        max_applications: 1,
+        authorized_by: 'user',
+        packet_hash: packetHash,
+        resume_version_id: app.resume_version_id,
+        payload_digest: computeApplicationPayloadDigest(app)
+    });
+    return { id, packetHash, resumeVersionId: app.resume_version_id };
+}
+
+async function runInteractiveApplication(options) {
+    if (!options.job) throw new Error('--job <jobId> is required');
+    const interactive = Boolean(process.stdin.isTTY);
+    const prompt = interactive ? createInterface({ input: process.stdin, output: process.stdout }) : null;
+    const headless = options.headless ? options.headless !== 'false' : !interactive;
+    const browserSession = createReusableBrowserSession({
+        headless, browser: options.browser || options.channel, enableEgressProxy: true
+    });
+    const workflow = {
+        browserSession, headless, dryRun: true, allowConsider: true, reuseOpenPage: true,
+        forceCompile: Boolean(options['force-compile']), logger: console.log
+    };
+    const show = ({ session, ...result }) => console.log(JSON.stringify(result, null, 2));
+    try {
+        let staged = await runApplicationWorkflow(options.job, workflow);
+        const asked = new Set();
+        while (prompt && staged.status === APPLICATION_STATES.NEEDS_USER_INPUT) {
+            const app = getApplication(staged.applicationId);
+            const checkpoint = JSON.parse(app.execution_metadata_json || '{}');
+            const pending = (checkpoint.pendingQuestions || []).filter(q => q.status !== 'answered' && !asked.has(q.key));
+            if (!pending.length) break;
+            let answered = 0;
+            for (const field of pending) {
+                const choices = field.options?.length ? ' [' + field.options.join(', ') + ']' : '';
+                const value = (await prompt.question(field.label + choices + ' (Enter to skip): ')).trim();
+                if (!value) continue;
+                const reusable = Boolean(options.reusable) &&
+                    /^y(?:es)?$/i.test((await prompt.question('Save this answer for future applications? [y/N] ')).trim());
+                recordUserAnswer({
+                    applicationId: app.id, questionKey: field.key, questionText: field.label,
+                    answerValue: value, field, source: 'user_cli', confirmedByUser: true, isGlobal: reusable
+                });
+                asked.add(field.key);
+                answered++;
+            }
+            if (!answered) break;
+            staged = await resumeApplicationWorkflow(app.id, workflow);
+        }
+        show(staged);
+        if (!prompt || staged.status !== APPLICATION_STATES.READY_FOR_REVIEW || options['dry-run']) return;
+        const response = await prompt.question('Review the packet before proceeding. Type submit to approve this application, or press Enter to finish: ');
+        if (response.trim() !== 'submit') return;
+        const { id } = authorizeReviewedApplication(staged.applicationId);
+        const final = await resumeApplicationWorkflow(staged.applicationId, {
+            ...workflow, submit: true, dryRun: false, explicitAuthorization: getSubmissionAuthorization(id)
+        });
+        show(final);
+        if (!headless && final.blockedBy === 'CAPTCHA') {
+            await prompt.question('The portal needs human verification. Press Enter when you are done with the browser: ');
+        }
+    } finally {
+        prompt?.close();
+        await browserSession.close();
+    }
+}
+
 async function main() {
     const command = process.argv[2];
     const rawArgs = process.argv.slice(3);
     const opts = parseArgs(rawArgs);
 
     switch (command) {
+        case 'run': {
+            await runInteractiveApplication(opts);
+            break;
+        }
+
         case 'apply': {
             const jobId = opts.job;
             if (!jobId) {
@@ -55,6 +140,7 @@ async function main() {
             const dryRun = Boolean(opts['dry-run']);
             const headless = opts.headless !== 'false';
             const browser = opts.browser || opts.channel || null;
+            const cdpUrl = opts.cdp === true ? 'http://127.0.0.1:9333' : (opts.cdp || null);
             const allowConsider = true;
             const userOverrideReason = 'User CLI invocation';
             const keepOpen = !headless;
@@ -65,8 +151,10 @@ async function main() {
                     dryRun,
                     headless,
                     browser,
+                    cdpUrl,
                     allowConsider,
                     userOverrideReason,
+                    forceCompile: Boolean(opts['force-compile']),
                     keepOpen,
                     logger: (msg) => console.log(msg)
                 });
@@ -121,35 +209,13 @@ async function main() {
                 console.error('Error: --application <applicationId> is required');
                 process.exit(1);
             }
-            const app = getApplication(appId);
-            if (!app) {
-                console.error(`Application not found: ${appId}`);
-                process.exit(1);
-            }
-
-            let packetHash = null;
-            if (app.review_packet_path && existsSync(app.review_packet_path)) {
-                const packetContent = readFileSync(app.review_packet_path, 'utf8');
-                packetHash = createHash('sha256').update(packetContent).digest('hex');
-            }
-
-            const payloadDigest = computeApplicationPayloadDigest(app);
-
-            const authId = createSubmissionAuthorization({
-                scope: 'single',
-                application_id: appId,
-                max_applications: 1,
-                authorized_by: 'user',
-                packet_hash: packetHash,
-                resume_version_id: app.resume_version_id || null,
-                payload_digest: payloadDigest
-            });
+            const { id: authId, packetHash, resumeVersionId } = authorizeReviewedApplication(appId);
 
             console.log(`\nSubmission explicitly authorized!`);
             console.log(`Authorization ID: ${authId}`);
             console.log(`Application ID: ${appId}`);
             if (packetHash) console.log(`Review Packet SHA-256: ${packetHash.slice(0, 16)}...`);
-            if (app.resume_version_id) console.log(`Resume Version ID: ${app.resume_version_id}`);
+            console.log(`Resume Version ID: ${resumeVersionId}`);
             console.log(`Status: active`);
             break;
         }
@@ -260,7 +326,8 @@ async function main() {
                     answerValue: value,
                     field,
                     source: 'user_cli',
-                    confirmedByUser: true
+                    confirmedByUser: true,
+                    isGlobal: Boolean(opts.reusable || opts.global)
                 });
                 console.log('\nAnswer recorded successfully:');
                 console.log(JSON.stringify(res, null, 2));
@@ -380,12 +447,17 @@ async function main() {
                     const dryRun = Boolean(workerOpts['dry-run']);
                     const res = await runWorkerBatch({
                         batchSize: limit,
+                        options: { headless: workerOpts.headless !== 'false', forceCompile: Boolean(workerOpts['force-compile']) },
                         standingPolicyOverrides: { auto_submit_enabled: autoSubmit },
                         dryRun,
                         logger: (msg) => console.log(msg)
                     });
                     console.log('\nWorker Batch Result:');
                     console.log(JSON.stringify(res, null, 2));
+                    if (workerOpts.cleanup) {
+                        const { cleanupArtifacts } = await import('../scripts/cleanup-artifacts.mjs');
+                        console.log(JSON.stringify(cleanupArtifacts({ apply: true }), null, 2));
+                    }
                     break;
                 }
                 case 'recover': {
@@ -419,6 +491,8 @@ Worker Commands:
             console.log(`
 Usage:
   node application/cli.mjs apply --job <jobId> [--dry-run] [--headless]
+  node application/cli.mjs run --job <jobId> [--dry-run] [--reusable] [--force-compile]
+  node application/cli.mjs worker batch --limit 5 [--cleanup] [--force-compile]
   node application/cli.mjs list [--state <NEEDS_USER_INPUT|READY_FOR_REVIEW|...>]
   node application/cli.mjs questions --application <appId>
   node application/cli.mjs answer --application <appId> --key <key> --value <value>

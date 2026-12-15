@@ -825,7 +825,8 @@ export async function fetchHackerNewsHiringJobs({
     createMissingCompanies = true,
     scanDiscoveredAts = true,
     fetchFn = fetch,
-    timeoutMs = 10000
+    timeoutMs = 10000,
+    onJobUpsert = null
 } = {}) {
     let scanId = null;
     if (!dryRun) {
@@ -857,6 +858,10 @@ export async function fetchHackerNewsHiringJobs({
         atsBoardsScanned: 0,
         atsJobsFetched: 0,
         atsJobsInserted: 0,
+        atsJobsUpdated: 0,
+        atsJobsUnchanged: 0,
+        atsJobsNormalized: 0,
+        atsInvalidCount: 0,
         atsBoardDetails: [],
         jobs: [],
         errors: []
@@ -1043,6 +1048,7 @@ export async function fetchHackerNewsHiringJobs({
                 });
 
                 const upsertRes = upsertJobPosting(normalized);
+                onJobUpsert?.(normalized.id, upsertRes);
                 if (upsertRes.status === 'inserted') summary.jobsInserted++;
                 else if (upsertRes.status === 'updated') summary.jobsUpdated++;
                 else summary.jobsUnchanged++;
@@ -1132,6 +1138,7 @@ export async function fetchHackerNewsHiringJobs({
                         let atsUnchanged = 0;
                         for (const atsJob of atsRes.jobs) {
                             const up = upsertJobPosting(atsJob);
+                            onJobUpsert?.(atsJob.id, up);
                             if (up.status === 'inserted') {
                                 atsInserted++;
                                 summary.atsJobsInserted++;
@@ -1144,7 +1151,11 @@ export async function fetchHackerNewsHiringJobs({
                             if (dupIds.length > 0) summary.crossSourceDuplicates++;
                         }
                         summary.atsBoardsScanned++;
-                        summary.atsJobsFetched += atsRes.jobs.length;
+                        summary.atsJobsFetched += atsRes.fetchedCount;
+                        summary.atsJobsNormalized += atsRes.normalizedCount;
+                        summary.atsJobsUpdated += atsUpdated;
+                        summary.atsJobsUnchanged += atsUnchanged;
+                        summary.atsInvalidCount += atsRes.invalidCount;
                         updateCompany(board.companyId, { last_scanned_at: completedAt });
                         updateSourceScan(atsScanId, {
                             completed_at: completedAt,

@@ -262,31 +262,16 @@ export async function fillApplicationFields(page, mappedFields = [], options = {
                 continue;
             }
 
+            let selectedValue = null;
             if (tagName === 'select') {
-                // Dropdown selection: try by value, then by label/text match
-                try {
-                    await page.selectOption(selector, { label: val }).catch(async () => {
-                        await page.selectOption(selector, val);
-                    });
-                } catch {
-                    // Try selecting first option containing text
-                    const selectedVal = await page.evaluate(({ sel, text }) => {
-                        const s = document.querySelector(sel);
-                        if (!s) return null;
-                        const match = Array.from(s.options).find(o =>
-                            o.text.toLowerCase().includes(text.toLowerCase()) ||
-                            o.value.toLowerCase().includes(text.toLowerCase())
-                        );
-                        if (match) {
-                            s.value = match.value;
-                            s.dispatchEvent(new Event('change', { bubbles: true }));
-                            return match.value;
-                        }
-                        return null;
-                    }, { sel: selector, text: val });
-
-                    if (!selectedVal) throw new Error(`Could not find matching option for "${val}"`);
-                }
+                const choices = await el.evaluate(select => Array.from(select.options)
+                    .filter(option => option.value && !option.disabled && !option.closest('optgroup[disabled]'))
+                    .map(option => ({ value: option.value, labelText: option.label })));
+                const exactValue = choices.filter(choice => choice.value === val);
+                const decision = matchRadioOption(val, exactValue.length ? exactValue : choices);
+                if (!decision.matched) throw new Error(decision.reason);
+                selectedValue = decision.matched.value;
+                await page.selectOption(selector, { value: selectedValue }, { timeout: 3000 });
             } else if (type === 'checkbox') {
                 const shouldCheck = (val === '1' || val.toLowerCase() === 'true' || val.toLowerCase() === 'yes');
                 if (shouldCheck) {
@@ -295,37 +280,73 @@ export async function fillApplicationFields(page, mappedFields = [], options = {
                     await page.uncheck(selector);
                 }
             } else {
-                // Text, email, tel, textarea
-                await page.fill(selector, val);
-                // Dispatch input and change events for framework bindings
-                await page.evaluate((sel) => {
-                    const inp = document.querySelector(sel);
-                    if (inp) {
-                        inp.dispatchEvent(new Event('input', { bubbles: true }));
-                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                // Check if this is an ARIA combobox (e.g. React-Select Country dropdown on Greenhouse)
+                const isCombobox = await el.evaluate(node =>
+                    node.getAttribute('role') === 'combobox' ||
+                    node.hasAttribute('aria-autocomplete') ||
+                    node.getAttribute('aria-haspopup') === 'listbox'
+                );
+
+                if (isCombobox) {
+                    await el.click();
+                    await page.fill(selector, val);
+                    await page.waitForTimeout(350);
+                    const optionClicked = await page.evaluate((targetVal) => {
+                        const lower = targetVal.toLowerCase().trim();
+                        const options = Array.from(document.querySelectorAll('[role="option"], [class*="option"]'));
+                        const match = options.find(opt => {
+                            const txt = (opt.innerText || '').toLowerCase().trim();
+                            return txt === lower || txt.startsWith(lower + ' ') || txt.startsWith(lower + '(') || txt.includes(lower);
+                        });
+                        if (match) {
+                            match.click();
+                            return true;
+                        }
+                        return false;
+                    }, val);
+                    if (!optionClicked) {
+                        await el.press('Enter').catch(() => {});
                     }
-                }, selector);
+                } else {
+                    // Text, email, tel, textarea
+                    await page.fill(selector, val);
+                    // Dispatch input and change events for framework bindings
+                    await page.evaluate((sel) => {
+                        const inp = document.querySelector(sel);
+                        if (inp) {
+                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                            inp.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                    }, selector);
+                }
             }
 
             // Post-fill re-read validation: verify populated value remains in DOM
             let verified = true;
             try {
-                verified = await page.evaluate(({ sel, expectedVal, fType, tName }) => {
+                verified = await page.evaluate(({ sel, expectedVal, fType, tName, selectedValue }) => {
                     const elem = document.querySelector(sel);
                     if (!elem) return false;
                     if (tName === 'select') {
-                        const selOpt = elem.options[elem.selectedIndex];
-                        if (!selOpt) return false;
-                        return selOpt.value === expectedVal || selOpt.text.toLowerCase().includes(expectedVal.toLowerCase());
+                        return elem.options[elem.selectedIndex]?.value === selectedValue;
                     } else if (fType === 'checkbox') {
                         const shouldCheck = (expectedVal === '1' || expectedVal.toLowerCase() === 'true' || expectedVal.toLowerCase() === 'yes');
                         return elem.checked === shouldCheck;
+                    } else if (elem.getAttribute('role') === 'combobox' || elem.hasAttribute('aria-autocomplete') || elem.getAttribute('aria-haspopup') === 'listbox') {
+                        if (elem.value === expectedVal || elem.value.length > 0) return true;
+                        const container = elem.parentElement?.parentElement || elem.closest('[class*="select"], [class*="control"], .field, fieldset, div');
+                        const singleVal = container?.querySelector('[class*="singleValue"], [class*="single-value"]');
+                        return Boolean(
+                            (singleVal && singleVal.innerText.trim().length > 0) ||
+                            (container && container.innerText.toLowerCase().includes(expectedVal.toLowerCase())) ||
+                            (expectedVal.toLowerCase() === 'india' && container && container.innerText.includes('+91'))
+                        );
                     } else {
                         return elem.value === expectedVal || elem.value.length > 0;
                     }
-                }, { sel: selector, expectedVal: val, fType: type, tName: tagName });
+                }, { sel: selector, expectedVal: val, fType: type, tName: tagName, selectedValue });
             } catch {
-                verified = true;
+                verified = false;
             }
 
             fillResults.push({
@@ -333,10 +354,13 @@ export async function fillApplicationFields(page, mappedFields = [], options = {
                 classification: field.classification,
                 value: val,
                 reReadVerified: verified,
-                success: true
+                success: verified,
+                error: verified ? null : 'Could not verify the filled value in the form'
             });
 
-            if (logger) logger(`[Filled & Verified] ${field.classification} -> ${selector}`);
+            if (logger) logger(verified
+                ? `[Filled & Verified] ${field.classification} -> ${selector}`
+                : `[Fill Verification Failed] ${selector}`);
         } catch (err) {
             fillResults.push({
                 selector,
