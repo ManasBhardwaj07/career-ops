@@ -513,10 +513,11 @@ async function main() {
                     break;
                 }
                 case 'cycle': {
-                    const autoSubmit = Boolean(workerOpts['auto-submit']);
+                    const policyOverrides = workerOpts['auto-submit'] === undefined ? {} : { auto_submit_enabled: workerOpts['auto-submit'] !== 'false' };
                     const dryRun = Boolean(workerOpts['dry-run']);
                     const res = await runWorkerCycle({
-                        standingPolicyOverrides: { auto_submit_enabled: autoSubmit },
+                        options: { headless: workerOpts.headless !== 'false', cdpUrl: await resolveCdpUrl(workerOpts, { headless: workerOpts.headless !== 'false' }), preserveCdpPage: true },
+                        standingPolicyOverrides: policyOverrides,
                         dryRun,
                         logger: (msg) => console.log(msg)
                     });
@@ -526,12 +527,13 @@ async function main() {
                 }
                 case 'batch': {
                     const limit = parseInt(workerOpts.limit || workerOpts.n || '5', 10);
-                    const autoSubmit = Boolean(workerOpts['auto-submit']);
+                    const policyOverrides = workerOpts['auto-submit'] === undefined ? {} : { auto_submit_enabled: workerOpts['auto-submit'] !== 'false' };
                     const dryRun = Boolean(workerOpts['dry-run']);
                     const res = await runWorkerBatch({
                         batchSize: limit,
-                        options: { headless: workerOpts.headless !== 'false', forceCompile: Boolean(workerOpts['force-compile']) },
-                        standingPolicyOverrides: { auto_submit_enabled: autoSubmit },
+                        concurrency: Number(workerOpts.concurrency || 1),
+                        options: { headless: workerOpts.headless !== 'false', forceCompile: Boolean(workerOpts['force-compile']), cdpUrl: await resolveCdpUrl(workerOpts, { headless: workerOpts.headless !== 'false' }), preserveCdpPage: true },
+                        standingPolicyOverrides: policyOverrides,
                         dryRun,
                         logger: (msg) => console.log(msg)
                     });
@@ -560,7 +562,7 @@ async function main() {
 Worker Commands:
   node application/cli.mjs worker inspect
   node application/cli.mjs worker cycle [--auto-submit] [--dry-run]
-  node application/cli.mjs worker batch [--limit <N>] [--auto-submit] [--dry-run]
+  node application/cli.mjs worker batch [--limit <N>] [--concurrency 1-4] [--cdp <URL>] [--auto-submit] [--dry-run]
   node application/cli.mjs worker recover
   node application/cli.mjs worker quota
 `);

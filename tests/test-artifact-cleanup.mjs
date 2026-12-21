@@ -26,12 +26,13 @@ try {
     const packet = fixture('output/review-packets/app_pending.json');
     const receipt = fixture('output/screenshots/app_confirmation.png');
     const activeScreen = fixture('output/screenshots/app_pending_dryrun.png');
+    const cover = fixture('output/cover-letters/active.pdf');
     const unique = fixture('output/resumes/unique.pdf', 'one copy');
     const recent = fixture('output/screenshots/recent.png', 'new', false);
     const testDb = fixture('data/test_active.db');
     const testWal = fixture('data/test_active.db-wal', 'live sidecar', false);
     db.prepare('INSERT INTO resume_versions VALUES (?, ?)').run(pdf, tex);
-    db.prepare('INSERT INTO applications VALUES (?, ?, ?)').run(review, null, JSON.stringify({ screenshotPath: activeScreen }));
+    db.prepare('INSERT INTO applications VALUES (?, ?, ?)').run(review, null, JSON.stringify({ screenshotPath: activeScreen, coverLetterPath: cover }));
     const removable = [
         fixture('output/resumes/copy.pdf', 'shared bytes'),
         fixture('output/resumes/unreferenced.tex'),
@@ -39,7 +40,8 @@ try {
         fixture('output/test_audit/stale.txt'),
         fixture('data/test_abandoned.db'),
         fixture('data/test_abandoned.db-shm'),
-        fixture('debug.log')
+        fixture('debug.log'),
+        fixture('output/cover-letters/expired.pdf')
     ];
     const dryRun = cleanupArtifacts({ root, db });
     assert.equal(dryRun.planned, removable.length);
@@ -47,7 +49,7 @@ try {
     const applied = cleanupArtifacts({ root, db, apply: true });
     assert.equal(applied.removed, removable.length);
     assert(removable.every(path => !existsSync(join(root, path))));
-    const preserved = [pdf, tex, review, packet, receipt, activeScreen, unique, recent, testDb, testWal];
+    const preserved = [cover, pdf, tex, review, packet, receipt, activeScreen, unique, recent, testDb, testWal];
     assert(preserved.every(path => existsSync(join(root, path))));
     assert.equal(cleanupArtifacts({ root, db, apply: true }).planned, 0);
     console.log('PASS: cleanup planning, reference protection, age, byte-identical copies, and idempotent apply');

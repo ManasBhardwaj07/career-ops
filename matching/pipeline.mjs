@@ -11,7 +11,7 @@
 import { createHash } from 'crypto';
 import { getCandidateFacts, getEvidenceForFact } from '../db/repo.mjs';
 import { candidateThresholds, isVerifiedFact } from '../config/candidate-profile.mjs';
-import { extractExperienceRequirement } from './job-requirements.mjs';
+import { extractExperienceRequirement, analyzeJobRequirements } from './job-requirements.mjs';
 
 // ─── TIER 1: TITLE SCREENING ──────────────────────────────────────────────────
 
@@ -43,6 +43,7 @@ export const POSITIVE_TITLE_PATTERNS = [
 ];
 
 export const NEGATIVE_TITLE_PATTERNS = [
+    /\bproduct\s*(?:manager|owner)\b/i,
     /\bsales\b/i,
     /\bbusiness\s*development(?:\s*(?:executive|associate|manager|intern|rep|representative))?\b/i,
     /\bbde\b/i,
@@ -1122,12 +1123,23 @@ export function evaluateJobOffer(job, candidateFacts = null, evidenceRecords = n
         recommendation = 'DO_NOT_APPLY';
     }
 
+    // The catalog score can omit technologies outside its catalog. The existing
+    // requirement analyzer must also clear mandatory skill gaps before APPLY.
+    const requirements = analyzeJobRequirements(job, {
+        experienceMonths: options.thresholds?.experience?.value
+    });
+    const mandatorySkillGaps = (requirements.missingMandatory || []).map(skill => skill.canonical);
+    if (recommendation === 'APPLY' && mandatorySkillGaps.length) recommendation = 'CONSIDER';
+    t3.mandatorySkillGaps = mandatorySkillGaps;
+
     return {
         tier1: t1,
         tier2: t2,
         tier3: t3,
         recommendation,
         finalScore: t3.matchScore,
-        reason: `Tier 1 & Tier 2 passed; Tier 3 match score is ${t3.matchScore}`
+        reason: mandatorySkillGaps.length && recommendation === 'CONSIDER'
+            ? `Mandatory technical evidence needs human review: ${mandatorySkillGaps.join(', ')}`
+            : `Tier 1 & Tier 2 passed; Tier 3 match score is ${t3.matchScore}`
     };
 }

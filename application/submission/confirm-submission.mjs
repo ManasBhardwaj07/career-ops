@@ -80,7 +80,26 @@ export async function confirmSubmission(page, adapter, {
     let confirmation = null;
 
     while (Date.now() - startTime < timeoutMs) {
+        const currentUrl = page.url();
+        const matchedPat = URL_CONFIRMATION_PATTERNS.find(pat => {
+            try { return new URL(currentUrl).pathname.toLowerCase().replace(/\/$/, '').endsWith(pat); }
+            catch { return false; }
+        });
+        if (matchedPat) {
+            const receiptScreenshotPath = await capturePostSubmissionScreenshot(page, {
+                applicationId, isConfirmed: true, outputDir, logger
+            });
+            return { status: 'CONFIRMED', finalUrl: currentUrl, confirmationReference: null,
+                matchedPhrase: `URL confirmation pattern matched: ${matchedPat}`, receiptScreenshotPath };
+        }
         const verification = await detectHumanVerification(page);
+        if (verification.status === 'UNABLE_TO_VERIFY' &&
+            /execution context was destroyed|cannot find context|navigation/i.test(verification.reason || '') &&
+            !page.isClosed?.()) {
+            await page.waitForLoadState?.('domcontentloaded', { timeout: Math.min(3000, Math.max(1, timeoutMs - (Date.now() - startTime))) }).catch(() => {});
+            await new Promise(resolve => setTimeout(resolve, 50));
+            continue;
+        }
         if (verification.blocked) {
             if (logger) logger('[Submission PAUSED] Visible CAPTCHA requires human verification.');
             const receiptScreenshotPath = await capturePostSubmissionScreenshot(page, {
@@ -103,8 +122,10 @@ export async function confirmSubmission(page, adapter, {
             if (!confirmation) {
                 try {
                     const currentUrl = (page.url ? page.url() : '') || '';
-                    const lowerUrl = currentUrl.toLowerCase();
-                    const matchedPat = URL_CONFIRMATION_PATTERNS.find(pat => lowerUrl.includes(pat));
+                    const matchedPat = URL_CONFIRMATION_PATTERNS.find(pat => {
+                        try { return new URL(currentUrl).pathname.toLowerCase().replace(/\/$/, '').endsWith(pat); }
+                        catch { return false; }
+                    });
                     if (matchedPat) {
                         confirmation = {
                             confirmed: true,

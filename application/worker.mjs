@@ -25,6 +25,9 @@ import {
     RECRUITMENT_OUTCOMES
 } from '../db/repo.mjs';
 import { runApplicationWorkflow, resumeApplicationWorkflow } from './apply.mjs';
+import { saveHumanCheckpoint } from './browser/human-checkpoint.mjs';
+import { exportApplicationsMarkdown } from '../tracking/export-tracker.mjs';
+import { verifySingleJob } from '../verification/verify-jobs.mjs';
 import { createReusableBrowserSession } from './browser/session.mjs';
 import {
     evaluateStandingAuthorization,
@@ -289,7 +292,14 @@ export async function processQueuedApplication(applicationId, {
         throw new Error(`Application not found: ${applicationId}`);
     }
 
-    const job = getJob(app.job_id);
+    let job = getJob(app.job_id);
+    if (job?.status === 'discovered' && !options.skipLivenessCheck) {
+        await verifySingleJob(job, { ...(options.livenessOptions || {}), dryRun: false });
+        job = getJob(app.job_id);
+    }
+    if (job?.status === 'discovered') {
+        throw new Error('Job liveness is still unverified; application remains unsubmitted');
+    }
     if (!job || job.status !== 'active') {
         logger(`Job ${app.job_id} is no longer active (status: ${job?.status || 'missing'}). Marking recruitment outcome DISCARDED.`);
         updateRecruitmentOutcome(applicationId, RECRUITMENT_OUTCOMES.DISCARDED, {
@@ -329,6 +339,11 @@ export async function processQueuedApplication(applicationId, {
 
     // ── 2. Handle Human Attention Checkpoint ─────────────────────────────────
     if (updatedApp.state === APPLICATION_STATES.NEEDS_USER_INPUT || updatedApp.state === APPLICATION_STATES.AUTHENTICATION_REQUIRED) {
+        if (!JSON.parse(updatedApp.execution_metadata_json || '{}').humanCheckpoint && options.browserSession) {
+            const page = await options.browserSession.getPage();
+            await saveHumanCheckpoint(page, applicationId, {status: updatedApp.state,
+                reason: 'Required application answers need human input'}, {persistOnly: true, screenshotPath: workflowResult.screenshotPath});
+        }
         logger(`[Worker:${workerId}] Application halted at human checkpoint: ${updatedApp.state}`);
         releaseLease(applicationId, { status: 'RELEASED' });
         return {
@@ -464,14 +479,13 @@ export async function runWorkerCycle({
 
     logger(`[Worker:${workerId}] Claimed application ${claim.application.id} (Score: ${claim.application.score})`);
 
-    const cycleOptions = typeof options === 'function'
-        ? options(claim.application.id, claim)
-        : (options.perJob?.[claim.application.id] ? { ...options, ...options.perJob[claim.application.id] } : options);
-
     let result = null;
     let cycleError = null;
 
     try {
+        const cycleOptions = typeof options === 'function'
+            ? options(claim.application.id, claim)
+            : (options.perJob?.[claim.application.id] ? { ...options, ...options.perJob[claim.application.id] } : options);
         result = await processQueuedApplication(claim.application.id, {
             workerId,
             standingPolicyOverrides,
@@ -532,6 +546,7 @@ export async function runWorkerCycle({
 export async function runWorkerBatch({
     workerId = `worker_${process.pid}_${Math.random().toString(36).slice(2, 6)}`,
     batchSize = 5,
+    concurrency = 1,
     standingPolicyOverrides = {},
     options = {},
     reuseBrowser = true,
@@ -540,40 +555,45 @@ export async function runWorkerBatch({
 } = {}) {
     logger(`[Worker:${workerId}] Starting worker batch (limit: ${batchSize})...`);
     const results = [];
-    // Per-job session settings may define different profiles or egress rules.
-    const sharedSession = reuseBrowser && typeof options !== 'function' && !options.perJob && !options.browserSession
-        ? createReusableBrowserSession({
-            ...options, headless: options.headless !== false, profileDir: options.profileDir || options.sessionDir,
-            enableEgressProxy: Boolean(options.enableEgressProxy), logger
-        })
-        : null;
-    const workflowOptions = sharedSession ? { ...options, browserSession: sharedSession, reuseOpenPage: true } : options;
-
-    try {
-        for (let i = 0; i < batchSize; i++) {
+    const slots = Math.min(4, Number(concurrency));
+    if (!Number.isInteger(slots) || slots < 1 || !Number.isInteger(batchSize) || batchSize < 1) {
+        throw new Error('Batch size and concurrency must be positive integers');
+    }
+    if (slots > 1 && options.browserSession) throw new Error('Concurrent slots require separate browser pages');
+    let reserved = 0;
+    async function runSlot(slot) {
+        while (reserved < batchSize) {
+            reserved++;
+            let session = null;
+            const workflowOptions = (id, claim) => {
+                const selected = typeof options === 'function' ? options(id, claim)
+                    : { ...options, ...(options.perJob?.[id] || {}) };
+                if (slots > 1 && !selected.cdpUrl && !process.env.CAREER_OPS_CDP_URL) {
+                    throw new Error('Concurrent worker slots require an explicit CDP browser URL');
+                }
+                if (reuseBrowser && !selected.browserSession) {
+                    session = createReusableBrowserSession({ ...selected,
+                        headless: selected.headless !== false,
+                        profileDir: selected.profileDir || selected.sessionDir,
+                        reuseOpenPage: false, preserveCdpPage: true, logger });
+                }
+                return { ...selected, ...(session ? { browserSession: session } : {}), preserveCdpPage: true };
+            };
             try {
-                const cycle = await runWorkerCycle({
-                    workerId,
-                    standingPolicyOverrides,
-                    options: workflowOptions,
-                    dryRun,
-                    logger
-                });
+                const cycle = await runWorkerCycle({ workerId: `${workerId}_${slot}`,
+                    standingPolicyOverrides, options: workflowOptions, dryRun, logger });
                 if (!cycle.claimed) break;
                 results.push(cycle);
-            } catch (fatalErr) {
-                logger(`[Worker:${workerId}] Fatal error in cycle loop: ${fatalErr.message}`);
-                results.push({
-                    claimed: false,
-                    processed: 0,
-                    fatalError: fatalErr.message
-                });
-                break;
+            } finally {
+                // Commit state, release the lease and export before the next claim.
+                try { exportApplicationsMarkdown(); }
+                finally { await session?.close(); }
             }
         }
-    } finally {
-        await sharedSession?.close();
     }
+    const settled = await Promise.allSettled(Array.from({ length: slots }, (_, i) => runSlot(i)));
+    const rejected = settled.find(result => result.status === 'rejected');
+    if (rejected) throw rejected.reason;
 
     const succeeded = results.filter(r => r.success && r.status === APPLICATION_STATES.CONFIRMED).length;
     const prepared = results.filter(r => r.status === APPLICATION_STATES.READY_FOR_REVIEW).length;

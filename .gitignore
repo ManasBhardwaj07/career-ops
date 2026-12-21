@@ -23,6 +23,7 @@ writing-samples/*
 # User config and customization (never auto-updated)
 config/profile.yml
 config/autofill-profile.yml
+config/standing-policy.json
 config/candidate-narratives.json
 config/candidate-facts-corpus.json
 config/candidate-skill-registry.json

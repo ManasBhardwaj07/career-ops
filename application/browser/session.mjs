@@ -104,6 +104,7 @@ export function createReusableBrowserSession(options = {}) {
     return {
         getPage: async () => (await getSession()).getPage(),
         navigate: async (...args) => (await getSession()).navigate(...args),
+        preserveForHuman: async () => (await getSession()).preserveForHuman?.(),
         close: async () => {
             const openSession = session;
             session = null;
@@ -132,7 +133,7 @@ export async function createBrowserSession(options = {}) {
 
     // 1. Optional CDP attach to the user's running Edge/Chrome window (no MCP upload limits)
     const resolvedCdpUrl = cdpUrl === true ? 'http://127.0.0.1:9333' : cdpUrl;
-    if (!headless && resolvedCdpUrl) {
+    if (resolvedCdpUrl) {
         try {
             const cdpBrowser = await chromium.connectOverCDP(resolvedCdpUrl, { timeout: 5000 });
             const cdpContext = cdpBrowser.contexts()[0] || await cdpBrowser.newContext({ viewport });
@@ -154,7 +155,7 @@ export async function createBrowserSession(options = {}) {
             const cdpPage = reusablePage || await cdpContext.newPage();
             if (logger) logger(`[Session] Attached to running browser via CDP (${resolvedCdpUrl})`);
 
-            const security = await attachBrowserSecurity(cdpContext, {
+            const security = await attachBrowserSecurity(cdpPage, {
                 allowedDomains,
                 allowAllPublicDomains,
                 allowedLocalOrigins,
@@ -195,7 +196,7 @@ export async function createBrowserSession(options = {}) {
             };
             return cdpSession;
         } catch (err) {
-            if (requireExistingPage) throw err;
+            if (requireExistingPage || options.cdpUrl) throw err;
             if (logger) logger(`[Session] CDP attach (${resolvedCdpUrl}) unavailable (${err.message}); falling back to local browser launch`);
         }
     }

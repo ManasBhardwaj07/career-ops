@@ -49,6 +49,7 @@ import {
 } from '../db/repo.mjs';
 
 import { evaluateJobOffer } from '../matching/pipeline.mjs';
+import { verifySingleJob } from '../verification/verify-jobs.mjs';
 
 import { generateResume } from '../resume/generate-resume.mjs';
 import { createBrowserSession } from './browser/session.mjs';
@@ -254,6 +255,10 @@ export async function runApplicationWorkflow(jobId, options = {}) {
         throw new Error(`Job posting not found in SQLite: ${jobId}`);
     }
 
+    if (job.status === 'discovered' && !options.skipLivenessCheck) {
+        await verifySingleJob(job, { ...(options.livenessOptions || {}), dryRun: false });
+        job = getJob(job.id);
+    }
     if (job.status !== 'active') {
         throw new Error(`Job posting is not active (current status: ${job.status}). Application aborted.`);
     }

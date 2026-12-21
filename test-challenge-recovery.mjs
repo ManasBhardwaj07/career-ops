@@ -28,6 +28,22 @@ try {
  ['hidden frame','<iframe style="display:none" src="https://hcaptcha.com/challenge"></iframe>','CLEAR']
  ]) await test(name,async()=>{await page.setContent(html);assert.equal((await detectHumanVerification(page)).status,status);});
  await test('inspection failure blocks',async()=>{const r=await detectHumanVerification({evaluate:async()=>{throw Error('disconnected')}});assert.equal(r.status,'UNABLE_TO_VERIFY');assert.equal(r.blocked,true);});
+ const {confirmSubmission}=await import('./application/submission/confirm-submission.mjs');
+ await test('redirect mid-inspection recovers without resubmit',async()=>{
+    let navigated=false;
+    const fake={url:()=>navigated?'https://example.test/confirmation':'https://example.test/apply',
+      evaluate:async()=>{navigated=true;throw Error('Execution context was destroyed during navigation');},
+      waitForLoadState:async()=>{},isClosed:()=>false};
+    assert.equal((await confirmSubmission(fake,null,{timeoutMs:500})).status,'CONFIRMED');
+ });
+ await test('closed page stays uncertain',async()=>{
+    const fake={url:()=> 'https://example.test/apply',evaluate:async()=>{throw Error('Target closed')},isClosed:()=>true};
+    const r=await confirmSubmission(fake,null,{timeoutMs:100});assert.equal(r.status,'UNCERTAIN_OUTCOME');assert.equal(r.blockedBy,'UNABLE_TO_VERIFY');
+ });
+ await test('success text in query is not a receipt',async()=>{
+    const fake={url:()=> 'https://example.test/apply?next=/confirmation',evaluate:async()=>({blocked:true,status:'UNABLE_TO_VERIFY',reason:'fixture'})};
+    assert.equal((await confirmSubmission(fake,null,{timeoutMs:100})).status,'UNCERTAIN_OUTCOME');
+ });
  repo.upsertCompany({id:'company-challenge-fixture',name:'Challenge Fixture',lifecycle_status:'APPROVED'});
  repo.upsertJobPosting({id:'job-challenge-fixture',company_id:'company-challenge-fixture',title:'Software Engineer',job_url:'https://example.test/job',status:'active',source:'generic'});
  repo.upsertApplication({id:'app_challenge_fixture',job_id:'job-challenge-fixture',company_id:'company-challenge-fixture',state:'READY_FOR_REVIEW'});

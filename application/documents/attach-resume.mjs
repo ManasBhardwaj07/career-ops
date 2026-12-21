@@ -13,6 +13,17 @@ import { basename } from 'path';
 import { validatePdf } from '../../resume/validate-pdf.mjs';
 import { verifyResumeIntegrity } from '../../resume/generate-latex-resume.mjs';
 
+// Native file dialogs share browser/OS focus across pages in this process.
+let uploadQueue = Promise.resolve();
+export async function withUploadLock(operation) {
+    const previous = uploadQueue;
+    let release;
+    uploadQueue = new Promise(resolve => { release = resolve; });
+    await previous;
+    try { return await operation(); }
+    finally { release(); }
+}
+
 /**
  * Attaches the verified resume PDF to the application form.
  */
@@ -118,16 +129,14 @@ export async function attachResume(page, {
                         if (el) el.scrollIntoView({ block: 'center', behavior: 'instant' });
                     }, attachBtnSelector);
                     await page.waitForTimeout(200);
-                    const [fileChooser] = await Promise.all([
-                        page.waitForEvent('filechooser', { timeout: 5000 }),
-                        page.click(attachBtnSelector)
-                    ]);
-                    await fileChooser.setFiles({
-                        name: fileName,
-                        mimeType: 'application/pdf',
-                        buffer: bytes
+                    await withUploadLock(async () => {
+                        const [fileChooser] = await Promise.all([
+                            page.waitForEvent('filechooser', { timeout: 5000 }),
+                            page.click(attachBtnSelector)
+                        ]);
+                        await fileChooser.setFiles({ name: fileName, mimeType: 'application/pdf', buffer: bytes });
+                        uploadedViaChooser = true;
                     });
-                    uploadedViaChooser = true;
                 } catch (attemptErr) {
                     if (attempt === 1) throw attemptErr;
                     await page.waitForTimeout(400);
@@ -275,12 +284,14 @@ export async function attachCoverLetter(page, { pdfPath, selector = null, logger
 
         if (attachBtnSelector) {
             await page.locator(attachBtnSelector).scrollIntoViewIfNeeded().catch(() => {});
-            const [fileChooser] = await Promise.all([
-                page.waitForEvent('filechooser', { timeout: 5000 }),
-                page.click(attachBtnSelector)
-            ]);
-            await fileChooser.setFiles({ name: fileName, mimeType: 'application/pdf', buffer: bytes });
-            uploadedViaChooser = true;
+            await withUploadLock(async () => {
+                const [fileChooser] = await Promise.all([
+                    page.waitForEvent('filechooser', { timeout: 5000 }),
+                    page.click(attachBtnSelector)
+                ]);
+                await fileChooser.setFiles({ name: fileName, mimeType: 'application/pdf', buffer: bytes });
+                uploadedViaChooser = true;
+            });
         }
     } catch {}
 

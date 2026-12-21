@@ -724,6 +724,73 @@ test('Case 33: Canonical DB safety (Verify data/job_agent.db is byte-identical a
     assert.strictEqual(currentCanonicalHash, baselineCanonicalHash, 'Canonical DB hash must remain strictly byte-identical');
 });
 
+await asyncTest('Case 34: Four CDP slots drain six jobs and preserve human checkpoints', async () => {
+    const { chromium } = await import('playwright');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { createServer } = await import('node:net');
+    const { withUploadLock } = await import('./application/documents/attach-resume.mjs');
+    const portProbe = createServer();
+    await new Promise(r => portProbe.listen(0, '127.0.0.1', r));
+    const port = portProbe.address().port;
+    await new Promise(r => portProbe.close(r));
+    const root = mkdtempSync(join(tmpdir(), 'career-four-tabs-'));
+    const browser = await chromium.launchPersistentContext(join(root,'cdp-profile'), {headless:true, args:[`--remote-debugging-port=${port}`]});
+    await browser.pages()[0]?.close();
+    const db = getDb();
+    try {
+        db.prepare("UPDATE job_postings SET status='closed'").run();
+        const fixtures = Array.from({length:6}, (_,i) => seedWorkerFixture(`fourtabs${i}`));
+        const { insertJobEvaluationRun } = await import('./db/repo.mjs');
+        for (const f of fixtures) insertJobEvaluationRun({job_id:f.jobId, eval_version:'fixture',tier1_passed:1,
+            tier2_eligibility:'PASS',tier2_gates_json:'[]',tier3_match_score:0.95,recommendation:'APPLY'});
+        let peak=0;
+        const options = (id) => {
+            peak=Math.max(peak,db.prepare("SELECT COUNT(*) AS n FROM application_leases WHERE status='PROCESSING' AND application_id IN ("+fixtures.map(()=>'?').join(',')+")").get(...fixtures.map(f=>f.appId)).n);
+            const index=fixtures.findIndex(f=>f.appId===id);
+            return {cdpUrl:`http://127.0.0.1:${port}`,headless:true, allowConsider:true,
+                profileDir:join(root, id),outputDir:root,resumeOutputDir:root,
+                reviewPacketsDir:join(root,'packets'),screenshotsDir:join(root,'screens'),
+                htmlContent:`<h1>Fixture ${index}</h1><form><label for="email">Email</label><input id="email" type="email" required>
+                  <label for="resume">Resume</label><input id="resume" type="file" required>
+                  ${index===0?'<label for="mystery">Required company-specific code</label><input id="mystery" required>':''}
+                  ${index===1?'<input type="password" required>':''}
+                  <button type="submit">Submit</button></form>`};
+        };
+        const r=await runWorkerBatch({batchSize:6,concurrency:4,options,dryRun:true,
+            standingPolicyOverrides:{auto_submit_enabled:false},logger:()=>{}});
+        assert.equal(peak,4);assert.equal(r.totalProcessed,6);assert.equal(new Set(r.results.map(x=>x.applicationId)).size,6);
+        assert.equal(r.prepared,4);assert.equal(r.paused,2);assert.equal(r.failed,0);
+        for (const f of fixtures) {
+            assert.notEqual(db.prepare('SELECT status FROM application_leases WHERE application_id=?').get(f.appId).status,'PROCESSING');
+        }
+        for (const f of fixtures.slice(0,2)) assert(JSON.parse(getApplication(f.appId).execution_metadata_json).humanCheckpoint);
+        const connection=await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+        const pages=connection.contexts()[0].pages();
+        assert.equal(pages.length,6);
+        assert.equal((await Promise.all(pages.map(p=>p.locator('h1').innerText()))).filter(t=>t.startsWith('Fixture')).length,6);
+        await connection.close();
+        let uploads=0, uploadPeak=0;
+        await Promise.all(Array.from({length:4},()=>withUploadLock(async()=>{uploads++;uploadPeak=Math.max(uploadPeak,uploads);await new Promise(r=>setTimeout(r,20));uploads--;})));
+        assert.equal(uploadPeak,1);
+        await assert.rejects(()=>withUploadLock(async()=>{throw Error('upload fixture failure')}));
+        assert.equal(await withUploadLock(async()=> 'recovered'),'recovered');
+    } finally { await browser.close(); rmSync(root,{recursive:true,force:true}); }
+});
+
+await asyncTest('Case 35: Discovered jobs verify on demand; closed and blocked probes fail closed', async () => {
+    const {runApplicationWorkflow}=await import('./application/apply.mjs');
+    for (const [status, expected] of [[200,'active'],[410,'expired'],[403,'discovered']]) {
+        const f=seedWorkerFixture(`liveness${status}`, {overrideStatus:'discovered'});
+        getDb().prepare("UPDATE job_postings SET title='Product Manager' WHERE id=?").run(f.jobId);
+        let calls=0;
+        await assert.rejects(()=>runApplicationWorkflow(f.jobId,{logger:()=>{},
+            livenessOptions:{fetchFn:async()=>{calls++;return {status,text:async()=>'<h1>Vacancy</h1><button>Apply now</button>'};}}}));
+        assert.equal(calls,1);assert.equal(getJob(f.jobId).status,expected);
+    }
+});
+
 console.log('====================================================');
 console.log(`📊 Application Worker Suite Results: ${passedCount} PASSED, ${failedCount} FAILED`);
 console.log('====================================================');

@@ -15,6 +15,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { CANDIDATE_SKILL_REGISTRY } from './matching/evidence-model.mjs';
 import {
     titleScreening,
     eligibilityCheck,
@@ -228,6 +229,41 @@ test('Non-tech role is blocked at Tier 1 and never evaluates Tier 3', () => {
 
 // ── 7. Canonical Database Immutability Check ────────────────────────────────
 console.log('\n--- 7. Canonical Database Immutability Check ---');
+
+for (const title of ['Product Manager', 'Technical Product Owner', 'Software Engineer / Product Manager']) {
+    test(`Product management excluded: ${title}`, () => {
+        assert.strictEqual(evaluateJobOffer({title}, [], []).recommendation, 'DO_NOT_APPLY');
+    });
+}
+
+test('Unicode and encoded experience ranges preserve mandatory minimums', () => {
+    // Both Greenhouse HTML and plain-text descriptions occur in live discovery.
+    for (const range of ['2\u20134', '2\u20144', '2&ndash;4', '2&#8211;4']) {
+        const result=evaluateJobOffer({title:'Software Engineer',location:'India',
+            description:`<p>You have ${range} years of professional software engineering experience.</p>`},
+            [{id:'fixture-exp',category:'experience',identifier:'total_experience_months',value:'7',verified:1}], [],
+            {thresholds:{experience:{value:7,evidence:['fixture-exp']},compensation:{value:4,evidence:[]}}});
+        assert.strictEqual(result.recommendation,'DO_NOT_APPLY');
+        assert(result.tier2.failedGates.includes('experience_seniority'));
+    }
+});
+
+test('A high catalog score cannot hide an unverified mandatory technology', () => {
+    const length = CANDIDATE_SKILL_REGISTRY.length;
+    CANDIDATE_SKILL_REGISTRY.push({canonical:'FixtureLanguage',aliases:[/\bfixturelanguage\b/i],classification:'UNVERIFIED'});
+    try {
+        const result = evaluateJobOffer({title:'Backend Engineer',location:'Bengaluru, India',
+            description:'Build Node.js services. FixtureLanguage is required.'}, [
+            {id:'fact-skill-nodejs',category:'skill',identifier:'nodejs',value:'Node.js',verified:true},
+            {id:'fact-skill-javascript',category:'skill',identifier:'javascript',value:'JavaScript',verified:true},
+            {category:'work_authorization',identifier:'work_authorization_india',value:'Authorized to work in India',verified:true},
+            {category:'experience',identifier:'total_months',value:'7',verified:true}
+        ], []);
+        assert(result.tier3.matchScore >= 0.7);
+        assert.strictEqual(result.recommendation,'CONSIDER');
+        assert(result.tier3.mandatorySkillGaps.includes('FixtureLanguage'));
+    } finally { CANDIDATE_SKILL_REGISTRY.length = length; }
+});
 
 test('Canonical database SHA-256 remains byte-identical', () => {
     const hashAfter = getFileHash(CANONICAL_DB_PATH);

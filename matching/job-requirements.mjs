@@ -78,6 +78,8 @@ export const TRANSFERABLE_ADJACENCIES = [
  */
 export function extractExperienceRequirement(fullText = '', title = '') {
     const clean = `${title}. ${fullText}`
+        .replace(/[\u2010-\u2015\u2212]/g, '-')
+        .replace(/&(?:ndash|mdash);|&#(?:8211|8212);|&#x(?:2013|2014);/gi, '-')
         .replace(/&lt;\/(?:li|p|div|h\d)&gt;|<\/(?:li|p|div|h\d)>|<br\s*\/?>|&lt;br\s*\/?&gt;/gi, '. ')
         .replace(/&lt;[^&]*?&gt;|<[^>]+>/g, ' ')
         .replace(/&nbsp;/gi, ' ')

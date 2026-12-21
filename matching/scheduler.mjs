@@ -33,7 +33,7 @@ import { verifyJobBatch, isJobVerifiedActive } from '../verification/verify-jobs
 import { runCrawlManager } from '../discovery/crawler/crawl-manager.mjs';
 import { runScanner } from '../scan-sqlite.mjs';
 
-const EVAL_VERSION = '3B.1.2';
+const EVAL_VERSION = '3B.1.3';
 
 /**
  * Computes an input fingerprint for idempotency
