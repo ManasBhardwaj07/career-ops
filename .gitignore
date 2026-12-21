@@ -62,6 +62,7 @@ data/sessions/
 data/vault/
 data/browser_profile/
 data/edge_cdp_profile/
+data/source_quarantine_state.json
 debug.log
 .runner.lock
 data/*.lock
