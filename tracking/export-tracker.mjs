@@ -10,12 +10,13 @@
  */
 
 import { existsSync, writeFileSync, mkdirSync } from 'fs';
-import { resolve, dirname } from 'path';
+import { resolve, dirname, relative, isAbsolute, sep, basename } from 'path';
 import { fileURLToPath } from 'url';
 import { getDb } from '../db/db.mjs';
 import { OPERATIONAL_APPLICATION_FILTER_SQL } from '../application/fixtures.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const WORKSPACE_ROOT = resolve(__dirname, '..');
 const DEFAULT_APPS_PATH = resolve(__dirname, '../data/applications.md');
 
 export const CANONICAL_COLUMNS = ['#', 'Fecha', 'Empresa', 'Rol', 'Score', 'Estado', 'PDF', 'Reporte', 'Notas'];
@@ -75,7 +76,9 @@ export function formatTrackerStatus(app) {
  */
 export function exportApplicationsMarkdown({
     outputPath = DEFAULT_APPS_PATH,
-    writeDisk = true,
+    // Tests may point the database at a disposable copy; do not let their
+    // default export overwrite the user's operational tracker.
+    writeDisk = process.env.CAREER_OPS_TEST !== '1',
     filter = null
 } = {}) {
     const db = getDb();
@@ -103,7 +106,8 @@ export function exportApplicationsMarkdown({
             j.title as job_title,
             j.job_url,
             rv.variant_label as resume_variant,
-            rv.file_path as resume_file_path
+            rv.file_path as resume_file_path,
+            rv.tailoring_facts_json as resume_tailoring_facts
         FROM applications a
         LEFT JOIN companies c ON a.company_id = c.id
         LEFT JOIN job_postings j ON a.job_id = j.id
@@ -175,7 +179,37 @@ export function exportApplicationsMarkdown({
 
         const statusStr = formatTrackerStatus(app);
 
-        const pdfStr = app.resume_file_path && existsSync(resolve(app.resume_file_path)) ? '✅' : '-';
+        let pdfStr = '-';
+        const pdfAbsolutePath = app.resume_file_path ? resolve(app.resume_file_path) : null;
+        const pdfExists = Boolean(pdfAbsolutePath && existsSync(pdfAbsolutePath));
+        let pdfHash = null;
+        if (app.resume_tailoring_facts) {
+            try {
+                const facts = typeof app.resume_tailoring_facts === 'string'
+                    ? JSON.parse(app.resume_tailoring_facts)
+                    : app.resume_tailoring_facts;
+                if (typeof facts?.pdf_sha256 === 'string' && /^[a-f0-9]{64}$/i.test(facts.pdf_sha256)) {
+                    pdfHash = facts.pdf_sha256.toLowerCase();
+                }
+            } catch {}
+        }
+        if (app.resume_version_id || app.resume_file_path) {
+            const versionLabel = `\`${app.resume_version_id || 'resume'}\``;
+            let pathLabel = pdfAbsolutePath ? basename(pdfAbsolutePath) : 'PDF path unavailable';
+            if (pdfAbsolutePath) {
+                const relPath = relative(WORKSPACE_ROOT, pdfAbsolutePath);
+                const insideWorkspace = relPath && !isAbsolute(relPath) && relPath !== '..' && !relPath.startsWith(`..${sep}`);
+                if (insideWorkspace) {
+                    const markdownPath = relPath.split(sep).map(encodeURIComponent).join('/');
+                    const linkTarget = relative(dirname(resolve(outputPath)), pdfAbsolutePath).split(sep).map(encodeURIComponent).join('/');
+                    pathLabel = `[${markdownPath}](${linkTarget})`;
+                } else {
+                    pathLabel = `outside workspace: \`${pathLabel}\``;
+                }
+            }
+            const digestLabel = pdfHash ? `sha256: \`${pdfHash}\`` : 'sha256 unavailable';
+            pdfStr = `${pdfExists ? '✅' : '⚠️'} ${versionLabel} ${pathLabel} (${digestLabel}${pdfExists ? '' : ', file missing'})`;
+        }
 
         // Report column: [num](report_path) or -
         let reportStr = '-';

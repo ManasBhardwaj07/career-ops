@@ -15,7 +15,7 @@
 
 import assert from 'assert';
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, writeFileSync, unlinkSync, copyFileSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, copyFileSync, mkdirSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -314,6 +314,7 @@ function prepareMockPreparedApp(prefix = 'se', {
         VALUES (?, ?, 'pdf', 'output/resumes/test.pdf', 1, datetime('now'))
     `).run(resumeVerId, jobId);
 
+    mkdirSync(resolve(process.cwd(), 'scratch'), { recursive: true });
     const packetPath = resolve(process.cwd(), 'scratch', `review_${appId}.md`);
     if (reviewPacketPresent) {
         writeFileSync(packetPath, `# Review Packet for ${appId}\n\nAll verified.`, 'utf8');

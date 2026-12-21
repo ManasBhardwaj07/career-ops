@@ -39,17 +39,19 @@ export function buildReviewPacket({
     const unansweredFields = mappedFields.filter(m => m.status !== 'mapped');
 
     const timestamp = new Date().toISOString();
-    let uploadFilename;
+    let uploadFilename, pdfSha256;
     try {
         const facts = JSON.parse(resumeVersion?.tailoring_facts_json || '{}');
+        pdfSha256 = facts.pdf_sha256;
         const filename = facts.attachment_filename;
         if (resumeVersion?.file_path && filename && filename !== basename(resumeVersion.file_path)) uploadFilename = filename;
     } catch {}
 
+    const mapped = key => filledFields.find(f => f.classification === key)?.mappedValue;
     const safeCandidate = {
-        name: candidateName || '[NOT CONFIGURED]',
-        email: candidateEmail || '[NOT CONFIGURED]',
-        phone: candidatePhone || '[NOT CONFIGURED]'
+        name: candidateName || mapped('full_name') || [mapped('first_name'), mapped('last_name')].filter(Boolean).join(' ') || '[NOT CONFIGURED]',
+        email: candidateEmail || mapped('email') || '[NOT CONFIGURED]',
+        phone: candidatePhone || mapped('phone') || '[NOT CONFIGURED]'
     };
 
     const packetData = {
@@ -74,9 +76,10 @@ export function buildReviewPacket({
             versionId: resumeVersion?.id,
             variant: resumeVersion?.variant_label,
             filePath: resumeVersion?.file_path,
+            sha256: pdfSha256 || resumeVersion?.file_hash || resumeVersion?.sha256,
             ...(uploadFilename ? { uploadFilename } : {}),
-            pageCount: resumeVersion?.page_count || 1,
-            atsParseScore: resumeVersion?.ats_parse_score || 1.0
+            pageCount: resumeVersion?.page_count ?? 'Unknown',
+            atsParseScore: resumeVersion?.ats_parse_score ?? 'Unscored'
         },
         validation: {
             valid: validationResult ? validationResult.valid : true,
@@ -111,7 +114,8 @@ export function buildReviewPacket({
         `- **Variant:** \`${packetData.resume.variant || 'default'}\``,
         `- **Page Count:** ${packetData.resume.pageCount} page(s)`,
         `- **File Path:** \`${packetData.resume.filePath || 'N/A'}\``,
-        `- **ATS Parse Score:** ${packetData.resume.atsParseScore} / 1.0`,
+        `- **PDF SHA-256:** ${packetData.resume.sha256 || 'Unregistered'}`,
+        `- **ATS Parse Score:** ${packetData.resume.atsParseScore}`,
         '',
         '## 2. Populated Form Fields',
         '| Classification | Field Label | Populated Value | Verified Source |',

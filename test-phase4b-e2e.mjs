@@ -547,6 +547,7 @@ async function runTestSuite() {
     let primaryAuthId;
     let packetHash;
     let payloadDigest;
+    let authorizedResumeVersionId;
     try {
         console.log('\n--- Step F: Review Packet & Cryptographic Authorization ---');
         const app = getApplication(recoveredAppId);
@@ -555,6 +556,7 @@ async function runTestSuite() {
         assert(packetContent.includes('Acme Corp'), 'Review packet must display correct employer');
         packetHash = createHash('sha256').update(packetContent).digest('hex');
         payloadDigest = computeApplicationPayloadDigest(app);
+        authorizedResumeVersionId = app.resume_version_id || generatedResumeId;
 
         pass('Test 11: Review packet contains user-supplied answers and employer context');
 
@@ -563,7 +565,7 @@ async function runTestSuite() {
             scope: 'single',
             application_id: recoveredAppId,
             packet_hash: packetHash,
-            resume_version_id: app.resume_version_id || generatedResumeId,
+            resume_version_id: authorizedResumeVersionId,
             payload_digest: payloadDigest,
             authorized_by: 'user'
         });
@@ -630,7 +632,7 @@ async function runTestSuite() {
             assert(resumeTamperCheck.reason.includes('differs from authorized resume version'), 'Rejection reason must indicate resume version difference');
             pass('Test 15: Rejection after resume version swap holds');
         } finally {
-            updateApplicationExecution(recoveredAppId, { resume_version_id: generatedResumeId }); // Always restore
+            updateApplicationExecution(recoveredAppId, { resume_version_id: authorizedResumeVersionId }); // Always restore the reviewed version
         }
 
     } catch (err) {

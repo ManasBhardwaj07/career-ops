@@ -190,7 +190,7 @@ async function runAllTests() {
             title: 'Senior Backend Engineer / Distributed Systems'
         };
         const dest = getResumeDestinationPath(mockJob);
-        assert.strictEqual(dest.filename, 'Jordan_Lee_Senior_Backend_Engineer_Distributed_Systems.pdf');
+        assert.strictEqual(dest.filename, 'Jordan_Lee_Backend_Engineer.pdf');
         assert.ok(dest.dir.includes('acme-corp'), 'Directory must include company slug');
         assert.ok(dest.dir.includes('job-swe-101'), 'Directory must include job slug');
         assert.strictEqual(dest.fullPath, join(dest.dir, dest.filename));
@@ -200,7 +200,7 @@ async function runAllTests() {
         }).filename, 'Jordan_Lee_Software_Engineer.pdf');
         assert.strictEqual(getResumeDestinationPath({
             ...mockJob, title: 'Software Engineer II, Full Stack (Frontend Focused) — Bengaluru', location: 'Bengaluru'
-        }).filename, 'Jordan_Lee_Software_Engineer_Full_Stack_Frontend_Focused.pdf');
+        }).filename, 'Jordan_Lee_Full_Stack_Engineer.pdf');
     });
 
     let compiledPdfPath;

@@ -19,6 +19,7 @@ import { isSyntheticApplication } from './fixtures.mjs';
 import {
     getApplication,
     getAllApplications,
+    getJob,
     createSubmissionAuthorization,
     getSubmissionAuthorization,
     getValidSubmissionAuthorization,
@@ -41,6 +42,43 @@ function parseArgs(args) {
         }
     }
     return opts;
+}
+
+const DEFAULT_CDP_URL = 'http://127.0.0.1:9333';
+
+export async function resolveCdpUrl(options = {}, { headless = true, probeUrl = DEFAULT_CDP_URL, timeoutMs = 300 } = {}) {
+    if (options.cdp === true) return DEFAULT_CDP_URL;
+    if (typeof options.cdp === 'string' && options.cdp.trim()) return options.cdp.trim();
+    if (process.env.CAREER_OPS_CDP_URL) return process.env.CAREER_OPS_CDP_URL;
+    if (headless) return null;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const response = await fetch(`${probeUrl}/json/version`, { signal: controller.signal });
+        if (!response.ok) return null;
+        const version = await response.json();
+        return typeof version.webSocketDebuggerUrl === 'string' ? probeUrl : null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function waitForBrowserClose(session) {
+    if (!session) return;
+    if (!process.stdin.isTTY) {
+        await session.close();
+        return;
+    }
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+        await prompt.question('Browser is open for review. Press Enter when finished.\n');
+    } finally {
+        prompt.close();
+        await session.close();
+    }
 }
 
 function authorizeReviewedApplication(appId) {
@@ -68,12 +106,22 @@ async function runInteractiveApplication(options) {
     if (!options.job) throw new Error('--job <jobId> is required');
     const interactive = Boolean(process.stdin.isTTY);
     const prompt = interactive ? createInterface({ input: process.stdin, output: process.stdout }) : null;
-    const headless = options.headless ? options.headless !== 'false' : !interactive;
+    const keepOpen = Boolean(options['keep-open']);
+    const headless = keepOpen ? false : (options.headless ? options.headless !== 'false' : !interactive);
+    const cdpUrl = await resolveCdpUrl(options, { headless });
+    const selectedJob = getJob(options.job);
     const browserSession = createReusableBrowserSession({
-        headless, browser: options.browser || options.channel, enableEgressProxy: true
+        headless,
+        cdpUrl,
+        browser: options.browser || options.channel,
+        enableEgressProxy: true,
+        reuseOpenPage: true,
+        expectedUrl: selectedJob?.job_url || options.job,
+        preserveCdpPage: !headless
     });
     const workflow = {
         browserSession, headless, dryRun: true, allowConsider: true, reuseOpenPage: true,
+        preserveCdpPage: !headless,
         forceCompile: Boolean(options['force-compile']), logger: console.log
     };
     const show = ({ session, ...result }) => console.log(JSON.stringify(result, null, 2));
@@ -116,7 +164,8 @@ async function runInteractiveApplication(options) {
         }
     } finally {
         prompt?.close();
-        await browserSession.close();
+        if (keepOpen) await waitForBrowserClose(browserSession);
+        else await browserSession.close();
     }
 }
 
@@ -138,12 +187,13 @@ async function main() {
                 process.exit(1);
             }
             const dryRun = Boolean(opts['dry-run']);
-            const headless = opts.headless !== 'false';
+            const keepOpen = Boolean(opts['keep-open']);
+            const headless = keepOpen ? false : opts.headless !== 'false';
             const browser = opts.browser || opts.channel || null;
-            const cdpUrl = opts.cdp === true ? 'http://127.0.0.1:9333' : (opts.cdp || null);
+            const cdpUrl = await resolveCdpUrl(opts, { headless });
             const allowConsider = true;
-            const userOverrideReason = 'User CLI invocation';
-            const keepOpen = !headless;
+            const userOverrideReason = null;
+            const holdWindow = keepOpen || !headless;
 
             try {
                 console.log(`Starting application workflow for: ${jobId}`);
@@ -154,22 +204,21 @@ async function main() {
                     cdpUrl,
                     allowConsider,
                     userOverrideReason,
+                    reuseOpenPage: true,
+                    preserveCdpPage: !headless,
                     forceCompile: Boolean(opts['force-compile']),
-                    keepOpen,
+                    keepOpen: holdWindow,
                     logger: (msg) => console.log(msg)
                 });
                 console.log('\nWorkflow Result:');
                 const { session, ...cleanRes } = res;
                 console.log(JSON.stringify(cleanRes, null, 2));
 
-                if (keepOpen && session) {
+                if (holdWindow && session) {
                     console.log('\n🌟 BROWSER WINDOW IS OPEN ON YOUR SCREEN!');
                     console.log('You can inspect the autofilled form and attached resume.');
                     console.log('Press Ctrl+C or Enter to close the browser session when done...');
-                    try {
-                        await new Promise((resolve) => process.stdin.once('data', resolve));
-                        await session.close();
-                    } catch {}
+                    await waitForBrowserClose(session);
                 }
             } catch (err) {
                 console.error(`Application workflow failed: ${err.message}`);
@@ -344,18 +393,37 @@ async function main() {
                 console.error('Error: --application <applicationId> is required');
                 process.exit(1);
             }
+            const app = getApplication(appId);
+            if (!app) throw new Error('Application not found');
+            const checkpoint = JSON.parse(app.execution_metadata_json || '{}').humanCheckpoint;
             const dryRun = Boolean(opts['dry-run']);
-            const headless = opts.headless !== 'false';
+            const keepOpen = Boolean(opts['keep-open']);
+            const headless = (keepOpen || checkpoint || opts.cdp) ? false : opts.headless !== 'false';
+            const cdpUrl = await resolveCdpUrl(opts, { headless });
+            const browserSession = keepOpen
+                ? createReusableBrowserSession({
+                    headless: false, cdpUrl, browser: opts.browser || opts.channel,
+                    reuseOpenPage: true, expectedUrl: checkpoint?.portalUrl || app.portal_url || getJob(app.job_id)?.job_url,
+                    requireExistingPage: Boolean(checkpoint), expectedTargetId: checkpoint?.browserTargetId,
+                    preserveCdpPage: true
+                })
+                : null;
             try {
                 console.log(`Resuming application workflow for: ${appId}`);
                 const res = await resumeApplicationWorkflow(appId, {
                     dryRun,
                     headless,
+                    cdpUrl,
+                    browserSession,
+                    reuseOpenPage: true,
+                    preserveCdpPage: !headless,
                     logger: (msg) => console.log(msg)
                 });
                 console.log('\nResume Result:');
                 console.log(JSON.stringify(res, null, 2));
+                if (keepOpen) await waitForBrowserClose(browserSession);
             } catch (err) {
+                if (browserSession) await browserSession.close().catch(() => {});
                 console.error(`Application resume failed: ${err.message}`);
                 process.exit(1);
             }
@@ -385,18 +453,33 @@ async function main() {
                 process.exit(1);
             }
 
-            const headless = opts.headless !== 'false';
+            const keepOpen = Boolean(opts['keep-open']);
+            const headless = keepOpen ? false : opts.headless !== 'false';
+            const cdpUrl = await resolveCdpUrl(opts, { headless });
+            const browserSession = keepOpen
+                ? createReusableBrowserSession({
+                    headless: false, cdpUrl, browser: opts.browser || opts.channel,
+                    reuseOpenPage: true, expectedUrl: app.portal_url || getJob(app.job_id)?.job_url,
+                    preserveCdpPage: true
+                })
+                : null;
 
             try {
                 console.log(`Submitting application: ${appId}`);
                 const res = await resumeApplicationWorkflow(appId, {
                     submit: true,
                     headless,
+                    cdpUrl,
+                    browserSession,
+                    reuseOpenPage: true,
+                    preserveCdpPage: !headless,
                     logger: (msg) => console.log(msg)
                 });
                 console.log('\nSubmission Result:');
                 console.log(JSON.stringify(res, null, 2));
+                if (keepOpen) await waitForBrowserClose(browserSession);
             } catch (err) {
+                if (browserSession) await browserSession.close().catch(() => {});
                 console.error(`Submission failed: ${err.message}`);
                 process.exit(1);
             }

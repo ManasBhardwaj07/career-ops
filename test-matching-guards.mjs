@@ -17,6 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
     titleScreening,
+    eligibilityCheck,
     getPriorityWeightForTitle,
     evaluateJobOffer,
     PRIORITY_TAXONOMY,
@@ -76,7 +77,8 @@ const BLOCKED_TITLES = [
     'QA Engineer',
     'Quality Assurance Engineer',
     'Test Automation Engineer',
-    'Software Engineer in Test'
+    'Software Engineer in Test',
+    'Social Media Intern (Instagram)'
 ];
 
 for (const title of BLOCKED_TITLES) {
@@ -125,6 +127,44 @@ test('Broader Software Engineer role with testing scope in description passes Ti
     const res = titleScreening(job);
     assert.strictEqual(res.passed, true);
     assert(res.matchedKeywords.some(k => k.toLowerCase().includes('software engineer')));
+});
+
+test('URL role slug seniority blocks a title that omits Senior at Tier 1', () => {
+    const job = {
+        title: 'Software Engineer',
+        job_url: 'https://careers.tether.io/o/senior-nodejs-software-engineer-holepunch-100-remote-worldwide',
+        description: 'Build Node.js services.'
+    };
+    const result = titleScreening(job);
+    assert.strictEqual(result.passed, false);
+    assert(result.rejectedKeywords.some(value => value === 'job_url_seniority:senior'));
+});
+
+test('Role slug markers apply to engineering jobs without matching tracking parameters', () => {
+    const job = { title: 'Software Engineer', location: 'India' };
+    for (const marker of ['vp', 'director', 'lead', 'staff', 'principal', 'senior']) {
+        const role = { ...job, job_url: 'https://example.org/jobs/' + marker + '-engineering/apply' };
+        assert.equal(titleScreening(role).passed, false);
+        assert(eligibilityCheck(role, [{ category: 'experience', identifier: 'total_months', value: '6', verified: true }]).failedGates.includes('experience_seniority'));
+    }
+    assert.equal(titleScreening({ ...job, job_url: 'https://example.org/jobs/123?ref=vp-engineering' }).passed, true);
+});
+
+test('URL role slug seniority independently fails the Tier 2 experience gate', () => {
+    const job = {
+        title: 'Software Engineer',
+        job_url: 'https://careers.tether.io/o/senior-nodejs-software-engineer-holepunch-100-remote-worldwide',
+        location: 'Bengaluru, India',
+        description: 'Build Node.js services.'
+    };
+    const facts = [
+        { id: 'fact-work-auth', category: 'work_authorization', identifier: 'work_authorization_india', value: 'Authorized to work in India', verified: true },
+        { id: 'fact-exp-7', category: 'experience', identifier: 'total_months', value: '7', verified: true }
+    ];
+    const result = eligibilityCheck(job, facts);
+    const experienceGate = result.gates.find(gate => gate.gate === 'experience_seniority');
+    assert.strictEqual(experienceGate.outcome, 'FAIL');
+    assert(result.failedGates.includes('experience_seniority'));
 });
 
 // ── 4. Priority Taxonomy Weighting (M2 & Defect B) ─────────────────────────

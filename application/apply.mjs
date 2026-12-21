@@ -1,3 +1,7 @@
+import { detectHumanVerification } from './browser/challenge-detector.mjs';
+import { saveHumanCheckpoint } from './browser/human-checkpoint.mjs';
+import { confirmSubmission } from './submission/confirm-submission.mjs';
+import { reconcileSubmissionOutcome } from './submission/reconcile-outcome.mjs';
 /**
  * application/apply.mjs — Universal Application Execution Engine
  *
@@ -17,7 +21,8 @@
  *    12. Strict submission authorization enforcement (default MANUAL_REVIEW)
  */
 
-import { existsSync, mkdirSync } from 'fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { resolve } from 'path';
 import { getDb } from '../db/db.mjs';
 import {
@@ -51,13 +56,63 @@ import { detectApplicationPortal } from './detection/detect-portal.mjs';
 import { getAdapterForPortal } from './adapters/index.mjs';
 import { mapFieldsToCandidateData } from './autofill/answer-mapper.mjs';
 import { attachCoverLetter } from './documents/attach-resume.mjs';
-import { getAnswerForIntent, CANONICAL_INTENTS } from './answers/bank.mjs';
+import { generatePerJdAnswer, CANONICAL_INTENTS, seedAnswerBank } from './answers/bank.mjs';
 import { validateApplication } from './validation/validate-application.mjs';
 import { buildReviewPacket } from './review/build-review-packet.mjs';
 import { canProceedToSubmit, computeApplicationPayloadDigest } from './submission/policy.mjs';
 import { submitApplication } from './submission/submit.mjs';
 import { installSubmitLock } from './browser/submit-lock.mjs';
 import { isVerifiedFact } from '../config/candidate-profile.mjs';
+
+async function stageCoverLetter({ page, applicationId, job, company, candidateFacts, fieldMapping, options, logger, previous }) {
+    const field = fieldMapping.mappings.find(f => f.classification === 'cover_letter' && f.type === 'file');
+    if (!field || (options.includeCoverLetter === false && !field.required && !previous)) return null;
+    let pdfPath = previous?.pdfPath;
+    if (!pdfPath) {
+        const contact = extractCandidateContact(options, candidateFacts);
+        const { resolveRuntimeCandidateIdentity } = await import('../resume/validate-pdf.mjs');
+        const rt = resolveRuntimeCandidateIdentity();
+        const candName = contact.candidateName || rt.name;
+        const candEmail = contact.candidateEmail || rt.email;
+        const candPhone = contact.candidatePhone || rt.phone;
+        if (!candName || !candEmail) throw new Error('Cover letter requires verified contact details');
+        const bodyText = generatePerJdAnswer(CANONICAL_INTENTS.COVER_LETTER,
+            { ...job, company_name: company?.name }, { candidateFacts }).content;
+        const coverDir = resolve(options.coverLettersDir || options.outputDir || 'output/cover-letters', applicationId);
+        mkdirSync(coverDir, { recursive: true });
+        const coverPdfPath = resolve(coverDir, `${candName.replace(/[^a-zA-Z0-9]+/g, '_')}_Cover_Letter.pdf`);
+        const coverPage = await page.context().newPage();
+        try {
+            const esc = (s) => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+            await coverPage.setContent(`<html><body style="font-family: Arial, sans-serif; margin: 48px; line-height: 1.5; color: #111;"><h2 style="margin-bottom:4px;">${esc(candName)}</h2><p style="margin-top:0;color:#555;font-size:13px;">${esc(candEmail)}${candPhone ? ' | ' + esc(candPhone) : ''}</p><hr/><p style="white-space:pre-wrap;font-size:14px;">${esc(bodyText)}</p></body></html>`);
+            await coverPage.pdf({ path: coverPdfPath, format: 'A4', printBackground: true });
+        } finally {
+            await coverPage.close().catch(() => {});
+        }
+        pdfPath = coverPdfPath;
+    }
+    const sha256 = createHash('sha256').update(readFileSync(pdfPath)).digest('hex');
+    if (previous && sha256 !== previous.sha256) throw new Error('Cover letter digest mismatch');
+    const upload = await attachCoverLetter(page, { pdfPath, selector: field.selector, logger });
+    if (!upload.success) throw new Error(upload.error);
+    Object.assign(field, { mappedValue: `${pdfPath} (SHA-256 ${sha256})`, status: 'mapped', source: 'cover_letter:verified_upload' });
+    fieldMapping.mappedCount = fieldMapping.mappings.filter(f => f.status === 'mapped').length;
+    return { pdfPath, sha256 };
+}
+
+async function refreshConditionalFields(page, adapter, mapping, context) {
+    // Greenhouse can reveal a separate race question after an ethnicity selection.
+    if (!mapping.mappings.some(f => f.classification === 'eeo_race' && f.status === 'mapped')) return;
+    const seen = new Set(mapping.mappings.map(f => f.selector));
+    const added = (await adapter.detectFields(page)).filter(f => !seen.has(f.selector) && f.type !== 'hidden');
+    if (!added.length) return;
+    const extra = mapFieldsToCandidateData(added, context);
+    mapping.mappings.push(...extra.mappings);
+    mapping.unknownRequiredFields.push(...extra.unknownRequiredFields);
+    mapping.sensitiveFieldsNeedingConfirmation.push(...extra.sensitiveFieldsNeedingConfirmation);
+    mapping.mappedCount += extra.mappedCount;
+    mapping.canAutoProceed &&= extra.canAutoProceed;
+}
 
 function snapshotMappedFields(mappings) {
     return mappings.filter(field => field.status === 'mapped').map(field => ({
@@ -74,10 +129,26 @@ async function waitForFormControls(page) {
     const controls = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select, [role="combobox"], [contenteditable="true"]';
     try {
         await page.waitForSelector(controls, { state: 'visible', timeout: 15000 });
+        // Greenhouse server-renders the form before its dropdown handlers are ready.
+        if (new URL(page.url()).hostname.endsWith('.greenhouse.io')) {
+            await page.waitForLoadState('load', { timeout: 15000 });
+        }
     } catch (error) {
         if (error.name !== 'TimeoutError') throw error;
         // Closed postings and authentication pages may have no form. Let the
         // workflow's existing field and attachment checks report the blocker.
+    }
+}
+
+function ensureAnswerBankSeeded(db, logger) {
+    try {
+        const row = db.prepare('SELECT COUNT(*) as c FROM answer_bank').get();
+        if (!row || row.c === 0) {
+            seedAnswerBank(db);
+            logger?.('Seeded answer_bank with canonical narrative templates.');
+        }
+    } catch {
+        // Ignore if answer_bank table is unavailable in minimal mock DBs
     }
 }
 
@@ -103,9 +174,9 @@ function extractCandidateContact(options = {}, candidateFacts = []) {
     };
 }
 
-async function captureReviewScreenshot(page, applicationId, logger) {
+async function captureReviewScreenshot(page, applicationId, logger, outputDir = null) {
     try {
-        const dir = resolve(process.cwd(), 'output/screenshots');
+        const dir = resolve(outputDir || resolve(process.cwd(), 'output/screenshots'));
         mkdirSync(dir, { recursive: true });
         const screenshotPath = resolve(dir, `${applicationId}_dryrun.png`);
         await page.screenshot({ path: screenshotPath, fullPage: true, timeout: 10000 });
@@ -275,7 +346,11 @@ export async function runApplicationWorkflow(jobId, options = {}) {
     if (!resumeVersion) {
         logger('Generating / resolving evidence-grounded tailored resume...');
         // Staging always needs a registered PDF, including when submission is disabled by dryRun.
-        const resumeResult = await generateResume({ jobId, forceCompile: options.forceCompile });
+        const resumeResult = await generateResume({
+            jobId,
+            forceCompile: options.forceCompile,
+            outputDir: options.resumeOutputDir || options.outputDir
+        });
         resumeVersion = getResumeVersion(resumeResult.resumeVersionId);
         resumePath = resumeResult.pdfPath;
     }
@@ -308,6 +383,9 @@ export async function runApplicationWorkflow(jobId, options = {}) {
         channel: options.channel,
         executablePath: options.executablePath,
         cdpUrl: options.cdpUrl,
+        reuseOpenPage: options.reuseOpenPage,
+        expectedUrl: job.job_url,
+        preserveCdpPage: options.preserveCdpPage || options.keepOpen,
         logger
     });
 
@@ -354,11 +432,16 @@ export async function runApplicationWorkflow(jobId, options = {}) {
         });
 
         // ── 9. Detect Form Fields ─────────────────────────────────────────────
+        const verification = await detectHumanVerification(page);
+        if (verification.blocked) { session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, verification); }
         logger('Scanning DOM for application form fields...');
-        const rawFields = await currentAdapter.detectFields(page);
+        let rawFields = await currentAdapter.detectFields(page);
+
         logger(`Detected ${rawFields.length} interactive form fields`);
 
         // ── 10. Map Fields to Candidate Facts & Verified Answers ──────────────
+        const db = getDb();
+        ensureAnswerBankSeeded(db, logger);
         const candidateFacts = getCandidateFacts();
         const candidateAnswers = getCandidateAnswers();
 
@@ -367,7 +450,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             candidateAnswers,
             resumePath,
             applicationId,
-            db: getDb()
+            db
         });
 
         logger(`Mapped ${fieldMapping.mappedCount} fields to verified candidate facts`);
@@ -385,8 +468,11 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             message: `Populating ${fieldMapping.mappedCount} mapped fields in DOM`
         });
 
-        const fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
+        let fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
         logger(`Successfully populated ${fillResult.successfulCount} fields in DOM`);
+        const afterFill = await detectHumanVerification(page);
+        if (afterFill.blocked) { session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, afterFill); }
+        await refreshConditionalFields(page, currentAdapter, fieldMapping, { candidateFacts, candidateAnswers, resumePath, applicationId, db });
 
         // ── 12. Attach Resume PDF ─────────────────────────────────────────────
         logger(`Attaching verified resume: ${resumePath}`);
@@ -399,49 +485,12 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             logger(`⚠️ Resume attachment could not locate file input: ${resumeAttachResult.error}`);
         } else {
             logger(`Resume attached successfully via ${resumeAttachResult.targetSelector}`);
-            // ATS resume auto-parsers (e.g. Greenhouse) can overwrite form inputs after upload; re-apply verified values
-            await currentAdapter.fill(page, fieldMapping.mappings);
         }
 
-        // ── 12b. Attach Cover Letter PDF whenever a cover-letter upload control is present ──
-        const coverLetterField = rawFields.find(f => f.classification === 'cover_letter' && f.type === 'file');
-        if (coverLetterField && options.includeCoverLetter !== false) {
-            try {
-                const db = getDb();
-                const coverAns = getAnswerForIntent(db, CANONICAL_INTENTS.COVER_LETTER, { applicationId });
-                const contact = extractCandidateContact(options, candidateFacts);
-                const { roleSanitized, runtimeName, runtimeEmail, runtimePhone } = await import('../resume/generate-latex-resume.mjs').then(async m => {
-                    const v = await import('../resume/validate-pdf.mjs');
-                    const rt = v.resolveRuntimeCandidateIdentity();
-                    return {
-                        ...m.getResumeDestinationPath(job),
-                        runtimeName: rt.name,
-                        runtimeEmail: rt.email,
-                        runtimePhone: rt.phone
-                    };
-                });
-                const candName = contact.candidateName || runtimeName || 'Candidate';
-                const candEmail = contact.candidateEmail || runtimeEmail || '';
-                const candPhone = contact.candidatePhone || runtimePhone || '';
-                const bodyText = coverAns?.content || `Dear Hiring Team,\n\nI am writing to express my interest in the ${job.title} role at ${company?.name || 'your company'}. With hands-on full-stack and backend engineering experience across TypeScript, Node.js, PostgreSQL, Redis, Docker, and React, I look forward to contributing to your engineering team.\n\nSincerely,\n${candName}`;
-                const coverDir = resolve(process.cwd(), 'output/cover-letters');
-                mkdirSync(coverDir, { recursive: true });
-                const coverPdfPath = resolve(coverDir, `${candName.replace(/[^a-zA-Z0-9]+/g, '_')}_Cover_Letter.pdf`);
-                const coverPage = await page.context().newPage();
-                try {
-                    const esc = (s) => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-                    await coverPage.setContent(`<html><body style="font-family: Arial, sans-serif; margin: 48px; line-height: 1.5; color: #111;"><h2 style="margin-bottom:4px;">${esc(candName)}</h2><p style="margin-top:0;color:#555;font-size:13px;">${esc(candEmail)}${candPhone ? ' | ' + esc(candPhone) : ''}</p><hr/><p style="white-space:pre-wrap;font-size:14px;">${esc(bodyText)}</p></body></html>`);
-                    await coverPage.pdf({ path: coverPdfPath, format: 'A4', printBackground: true });
-                } finally {
-                    await coverPage.close().catch(() => {});
-                }
-                await attachCoverLetter(page, { pdfPath: coverPdfPath, logger });
-                // Re-apply mapped fields in case cover-letter upload triggers a form re-render
-                await currentAdapter.fill(page, fieldMapping.mappings);
-            } catch (coverErr) {
-                logger(`⚠️ Cover letter generation/upload notice: ${coverErr.message}`);
-            }
-        }
+        const coverLetter = await stageCoverLetter({ page, applicationId, job, company, candidateFacts, fieldMapping, options, logger });
+        fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
+        const afterUpload = await detectHumanVerification(page);
+        if (afterUpload.blocked) { session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, afterUpload); }
 
         // ── 13. Mandatory Human Verification Check ────────────────────────────
         if (!fieldMapping.canAutoProceed) {
@@ -467,7 +516,8 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 candidatePhone: contactInfo.candidatePhone,
                 resumeVersion,
                 mappedFields: fieldMapping.mappings,
-                submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW'
+                submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW',
+                outputDir: options.reviewPacketsDir || options.outputDir
             });
 
             const pendingQuestions = [];
@@ -509,9 +559,10 @@ export async function runApplicationWorkflow(jobId, options = {}) {
 
             const checkpoint = {
                 formStep: 1,
-                fieldsDetected: rawFields.length,
+                fieldsDetected: fieldMapping.mappings.length,
                 fieldsMapped: fieldMapping.mappedCount,
                 unknownRequiredCount: fieldMapping.unknownRequiredFields.length,
+                coverLetter,
                 completedFields: snapshotMappedFields(fieldMapping.mappings),
                 pendingQuestions,
                 resumeAttached: resumeAttachResult.success,
@@ -520,7 +571,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 lastCheckpointAt: new Date().toISOString()
             };
 
-            const screenshotPath = await captureReviewScreenshot(page, applicationId, logger);
+            const screenshotPath = await captureReviewScreenshot(page, applicationId, logger, options.screenshotsDir || options.outputDir);
             checkpoint.screenshotPath = screenshotPath;
 
             updateApplicationExecution(applicationId, {
@@ -597,11 +648,12 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 outputDir: options.reviewPacketsDir || options.outputDir
             });
 
-            const screenshotPath = await captureReviewScreenshot(page, applicationId, logger);
+            const screenshotPath = await captureReviewScreenshot(page, applicationId, logger, options.screenshotsDir || options.outputDir);
             updateApplicationExecution(applicationId, {
                 review_packet_path: reviewPacket.mdPath,
                 execution_metadata_json: {
-                    fieldsDetected: rawFields.length,
+                    coverLetter,
+                    fieldsDetected: fieldMapping.mappings.length,
                     fieldsMapped: fieldMapping.mappedCount,
                     resumeAttached: resumeAttachResult.success,
                     validationPassed: validationResult.valid,
@@ -649,14 +701,15 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             outputDir: options.reviewPacketsDir || options.outputDir
         });
 
-        const screenshotPath = await captureReviewScreenshot(page, applicationId, logger);
+        const screenshotPath = await captureReviewScreenshot(page, applicationId, logger, options.screenshotsDir || options.outputDir);
         updateApplicationExecution(applicationId, {
             review_packet_path: reviewPacket.mdPath,
             execution_metadata_json: {
-                fieldsDetected: rawFields.length,
+                fieldsDetected: fieldMapping.mappings.length,
                 fieldsMapped: fieldMapping.mappedCount,
                 resumeAttached: resumeAttachResult.success,
                 validationPassed: validationResult.valid,
+                coverLetter,
                 completedFields: snapshotMappedFields(fieldMapping.mappings),
                 pendingQuestions: [],
                 screenshotPath
@@ -732,6 +785,9 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         throw new Error(`Application record not found: ${applicationId}`);
     }
 
+    const recoveryMetadata = JSON.parse(app.execution_metadata_json || '{}');
+    const recoveryCheckpoint = recoveryMetadata.humanCheckpoint;
+    const attempted = Boolean(recoveryCheckpoint?.submitAttempted);
     if (submit) {
         if (app.state !== APPLICATION_STATES.READY_FOR_REVIEW) {
             throw new Error(`Application ${applicationId} cannot be submitted from state: ${app.state}. Must be in READY_FOR_REVIEW.`);
@@ -740,7 +796,8 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         const resumableStates = [
             APPLICATION_STATES.NEEDS_USER_INPUT,
             APPLICATION_STATES.PORTAL_OPENED,
-            APPLICATION_STATES.FORM_FILLING
+            APPLICATION_STATES.FORM_FILLING,
+            ...(recoveryCheckpoint ? [APPLICATION_STATES.AUTHENTICATION_REQUIRED, APPLICATION_STATES.UNCERTAIN_OUTCOME] : [])
         ];
         if (!resumableStates.includes(app.state)) {
             throw new Error(`Application ${applicationId} cannot be resumed from state: ${app.state}. Must be one of: ${resumableStates.join(', ')}`);
@@ -751,7 +808,7 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
     if (!job) {
         throw new Error(`Associated job posting not found: ${app.job_id}`);
     }
-    if (job.status !== 'active') {
+    if (!attempted && job.status !== 'active') {
         throw new Error(`Job posting is no longer active (status: ${job.status}). Continuation aborted.`);
     }
 
@@ -781,7 +838,7 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
     }
 
     // Check pending questions in checkpoint metadata (only for normal resume)
-    if (!submit) {
+    if (!submit && !recoveryCheckpoint) {
         const pendingQuestions = Array.isArray(metadata.pendingQuestions) ? metadata.pendingQuestions : [];
         const remainingUnanswered = [];
 
@@ -816,6 +873,8 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
     let resumeVersion = null;
     let resumePath = null;
     if (app.resume_version_id) {
+        // Historical records without a registered digest fail closed in
+        // attachResume. Reconciliation is explicit via scripts/reconcile-resumes.mjs.
         resumeVersion = getResumeVersion(app.resume_version_id);
         if (resumeVersion) resumePath = resumeVersion.file_path;
     }
@@ -845,6 +904,11 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         channel: options.channel,
         executablePath: options.executablePath,
         cdpUrl: options.cdpUrl,
+        reuseOpenPage: Boolean(recoveryCheckpoint) || options.reuseOpenPage,
+        requireExistingPage: Boolean(recoveryCheckpoint),
+        expectedTargetId: recoveryCheckpoint?.browserTargetId,
+        expectedUrl: recoveryCheckpoint?.portalUrl || app.portal_url || job.job_url,
+        preserveCdpPage: options.preserveCdpPage || options.keepOpen,
         logger
     });
 
@@ -860,22 +924,42 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         if (options.htmlContent) {
             await page.setContent(options.htmlContent);
             await installSubmitLock(page);
-        } else {
+        } else if (!recoveryCheckpoint) {
             if (!options.reuseOpenPage || page.url() !== portalUrl) await session.navigate(portalUrl);
-            await waitForFormControls(page);
         }
+        const verification = await detectHumanVerification(page);
+        if (verification.blocked) {
+            session.preserveForHuman?.();
+            if (recoveryCheckpoint) return { applicationId, status: app.state, blockedBy: verification.status, reason: verification.reason };
+            return await saveHumanCheckpoint(page, applicationId, verification);
+        }
+        if (attempted) {
+            const adapter = getAdapterForPortal(app.portal_type || 'generic', { logger });
+            const outcome = await confirmSubmission(page, adapter, { applicationId, logger, timeoutMs: options.confirmationTimeoutMs ?? 15000 });
+            if (outcome.status === 'CONFIRMED') {
+                updateApplicationExecution(applicationId, { execution_metadata_json: { ...metadata, humanCheckpoint: { ...recoveryCheckpoint, resolvedAt: new Date().toISOString() }, receipt_screenshot_path: outcome.receiptScreenshotPath } });
+                reconcileSubmissionOutcome(applicationId, { outcome: 'CONFIRMED', confirmationReference: outcome.confirmationReference, notes: 'Confirmation observed after human verification; no second submit click', actor: 'system' });
+                return { applicationId, ...outcome };
+            }
+            session.preserveForHuman?.();
+            return { applicationId, status: 'UNCERTAIN_OUTCOME', blockedBy: outcome.blockedBy, reason: outcome.reason };
+        }
+        if (recoveryCheckpoint) updateApplicationState(applicationId, APPLICATION_STATES.FORM_FILLING, { actor: 'user', eventType: 'human_verification_resolved', message: 'Verification resolved; rechecking form and attachment' });
+        await waitForFormControls(page);
 
         detectedPortal = await detectApplicationPortal(portalUrl, page);
         currentAdapter = getAdapterForPortal(detectedPortal.type, { logger });
 
         logger('Scanning DOM and mapping with confirmed answers...');
+        const db = getDb();
+        ensureAnswerBankSeeded(db, logger);
         const rawFields = await currentAdapter.detectFields(page);
         const fieldMapping = mapFieldsToCandidateData(rawFields, {
             candidateFacts,
             candidateAnswers,
             resumePath,
             applicationId,
-            db: getDb()
+            db
         });
 
         // Verify that now all required and sensitive fields are mapped
@@ -898,8 +982,17 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
 
         // Populate fields in DOM
         logger(`Populating ${fieldMapping.mappedCount} fields in DOM...`);
-        const fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
+        let fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
         logger(`Successfully populated ${fillResult.successfulCount} fields`);
+        const afterFill = await detectHumanVerification(page);
+        if (afterFill.blocked) { session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, afterFill); }
+        await refreshConditionalFields(page, currentAdapter, fieldMapping, { candidateFacts, candidateAnswers, resumePath, applicationId, db });
+        if (!fieldMapping.canAutoProceed) {
+            updateApplicationState(applicationId, APPLICATION_STATES.NEEDS_USER_INPUT, {
+                actor: 'system', eventType: 'needs_user_input', message: 'Additional questions require review'
+            });
+            return { applicationId, status: APPLICATION_STATES.NEEDS_USER_INPUT, resumed: false };
+        }
 
         // Reopening the portal requires fresh proof of attachment on the current form.
         let resumeAttached = false;
@@ -910,10 +1003,12 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
                 pdfPath: resumePath
             });
             resumeAttached = attachRes.success;
-            if (resumeAttached) {
-                await currentAdapter.fill(page, fieldMapping.mappings);
-            }
         }
+
+        const coverLetter = await stageCoverLetter({ page, applicationId, job, company, candidateFacts, fieldMapping, options, logger, previous: metadata.coverLetter });
+        fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
+        const afterUpload = await detectHumanVerification(page);
+        if (afterUpload.blocked) { session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, afterUpload); }
 
         // Handle multi-step if present
         const nextStepResult = await currentAdapter.handleNextStep(page);
@@ -1027,13 +1122,18 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
 
         const updatedCheckpoint = {
             ...metadata,
+            coverLetter,
+            screenshotPath: await captureReviewScreenshot(page, applicationId, logger, options.screenshotsDir || options.outputDir),
+            humanCheckpoint: metadata.humanCheckpoint ? { ...metadata.humanCheckpoint, resolvedAt: new Date().toISOString() } : undefined,
+            unknownRequiredCount: 0,
             formStep: metadata.formStep || 1,
-            fieldsDetected: rawFields.length,
+            fieldsDetected: fieldMapping.mappings.length,
             fieldsMapped: fieldMapping.mappedCount,
             completedFields: snapshotMappedFields(fieldMapping.mappings),
             pendingQuestions: [],
             resumeAttached,
             validationPassed: validationResult.valid,
+            validationErrors: validationResult.errors,
             lastCheckpointAt: new Date().toISOString()
         };
 
@@ -1065,7 +1165,7 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         };
 
     } finally {
-        if (!browserSession) {
+        if (!browserSession && !options.keepOpen) {
             await session.close();
         }
     }

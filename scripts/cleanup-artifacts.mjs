@@ -168,6 +168,7 @@ export function cleanupArtifacts({
     days = 7,
     maxBackups = 2,
     maxOutputMb = 250,
+    pruneBackups = false,
     apply = false,
     db = getDb(),
     now = Date.now()
@@ -177,10 +178,10 @@ export function cleanupArtifacts({
     const cutoff = now - days * 86400000;
     const isProtected = protectionSet(db, root);
     const basePlanned = cleanupPlan(root, cutoff, isProtected);
-    const backupPlanned = backupCleanupPlan(root, maxBackups);
+    const backupPlanned = pruneBackups ? backupCleanupPlan(root, maxBackups) : [];
     const thresholdPlanned = sizeThresholdPlan(root, maxOutputMb, [...basePlanned, ...backupPlanned], isProtected);
     const planned = [...basePlanned, ...backupPlanned, ...thresholdPlanned].sort((a, b) => a.path.localeCompare(b.path));
-    const summary = { mode: apply ? 'apply' : 'dry-run', days, maxBackups, maxOutputMb, planned: planned.length, plannedBytes: 0, removed: 0, reclaimedBytes: 0, files: [], skipped: [] };
+    const summary = { mode: apply ? 'apply' : 'dry-run', days, maxBackups, maxOutputMb, pruneBackups, planned: planned.length, plannedBytes: 0, removed: 0, reclaimedBytes: 0, files: [], skipped: [] };
     if (apply) db.exec('BEGIN IMMEDIATE');
     try {
         const stillProtected = apply ? protectionSet(db, root) : null;
@@ -233,7 +234,8 @@ if (process.argv[1] && resolve(process.argv[1]) === script) {
         const days = dayOption < 0 ? 7 : Number(args[dayOption + 1]);
         const maxBackups = backupOption < 0 ? 2 : Number(args[backupOption + 1]);
         const maxOutputMb = sizeOption < 0 ? 250 : Number(args[sizeOption + 1]);
-        console.log(JSON.stringify(cleanupArtifacts({ days, maxBackups, maxOutputMb, apply: args.includes('--apply') }), null, 2));
+        const pruneBackups = args.includes('--prune-backups');
+        console.log(JSON.stringify(cleanupArtifacts({ days, maxBackups, maxOutputMb, pruneBackups, apply: args.includes('--apply') }), null, 2));
     } catch (error) {
         console.error(error.message);
         process.exitCode = 1;

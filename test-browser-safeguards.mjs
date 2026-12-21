@@ -74,6 +74,45 @@ console.log('====================================================\n');
 const browser = await chromium.launch({ headless: true });
 
 try {
+    await test('Self-identification cannot reuse a generic race answer on a different question', () => {
+        const field = { id: 'self_id', label: 'Are you a member of this group?', classification: 'eeo_race', isSensitive: true };
+        const candidateAnswers = [{ question_key: 'eeo_race', answer_value: 'Other', confirmed_by_user: 1 }];
+        const mapped = mapFieldsToCandidateData([field], { candidateAnswers });
+        assert.equal(mapped.mappings[0].mappedValue, null);
+        assert.equal(mapped.canAutoProceed, false);
+    });
+
+    await test('A resume alone cannot satisfy a required cover letter', async () => {
+        const { validateApplication } = await import('./application/validation/validate-application.mjs');
+        const checked = await validateApplication(null, {
+            resumeAttached: true,
+            mappedFields: [{ type: 'file', label: 'Cover letter', classification: 'cover_letter', required: true }]
+        });
+        assert.equal(checked.valid, false);
+        assert.match(checked.errors[0], /Cover letter/);
+    });
+
+    await test('Ashby binary answers survive hidden checkboxes without submitting', async () => {
+        const { detectFields } = await import('./application/detection/detect-fields.mjs');
+        const { installSubmitLock } = await import('./application/browser/submit-lock.mjs');
+        const page = await browser.newPage();
+        const question = 'Do you have experience with AI coding agents such as GitHub Copilot?';
+        await page.setContent(`<form onsubmit="window.sent=true;return false">
+            <label>${question}</label><div class="ashby-application-form-input-yesno">
+            <button aria-pressed="false" data-option="no">No</button>
+            <button aria-pressed="false" data-option="yes" onclick="this.setAttribute('aria-pressed','true')">Yes</button>
+            <input type="checkbox" hidden name="choice"></div></form>`);
+        await installSubmitLock(page);
+        const fields = await detectFields(page);
+        assert.equal(fields.length, 1);
+        const { mappings } = mapFieldsToCandidateData(fields, { candidateAnswers: [{
+            question_key: question, question_text: question, confirmed_by_user: 1, answer_value: 'Yes'
+        }] });
+        assert.equal((await fillApplicationFields(page, mappings)).successfulCount, 1);
+        assert.equal(await page.locator('[aria-pressed=true]').innerText(), 'Yes');
+        assert.equal(await page.evaluate(() => Boolean(window.sent)), false);
+        await page.close();
+    });
     // ── 1. Navigation Submit Guard ────────────────────────────────────────────
     await test('1.1: handleNextStep skips implicit <button>Continue</button> inside <form> without submitting', async () => {
         const page = await browser.newPage();

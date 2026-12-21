@@ -667,6 +667,7 @@ await asyncTest('submitApplication recovers from in-flight browser crash and rec
     };
 
     const mockCrashingPage = {
+        evaluate: async () => ({ blocked: false, status: 'CLEAR' }),
         click: async () => { throw new Error('Target page crashed / connection reset'); },
         url: () => 'https://example.com/apply'
     };

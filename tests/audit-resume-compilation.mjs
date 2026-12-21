@@ -57,13 +57,14 @@ async function auditResumes() {
 
         // Extract links and validation
         const val = validateCompiledPdf(res.pdfPath);
+        const links = extractLinksFromPdf(res.pdfPath);
 
         console.log(`  -> Compiled: ${res.pdfPath}`);
         console.log(`  -> Pages: ${val.pageCount} (Expected: 1)`);
         console.log(`  -> File size: ${stats.size} bytes`);
         console.log(`  -> SHA-256: ${pdfHash}`);
         console.log(`  -> Projects Selected: ${res.projectOrder.map(p => p.title || p).join(' | ')}`);
-        console.log(`  -> ATS Links count: ${val.links?.length || 0}`);
+        console.log(`  -> ATS Links count: ${links.length}`);
 
         results.push({
             role: tv.role,
@@ -73,7 +74,7 @@ async function auditResumes() {
             sizeBytes: stats.size,
             hash: pdfHash,
             projects: res.projectOrder.map(p => p.title || p),
-            linksCount: val.links?.length || 0
+            linksCount: links.length
         });
     }
 

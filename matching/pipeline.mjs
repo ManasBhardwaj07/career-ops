@@ -52,7 +52,7 @@ export const NEGATIVE_TITLE_PATTERNS = [
     /\bmarketing\b/i,
     /\bdigital\s*marketing\b/i,
     /\bseo\s*(?:specialist|executive|expert|analyst)\b/i,
-    /\bsocial\s*media\s*(?:manager|executive|specialist)\b/i,
+    /\bsocial[\s-]*media\b/i,
     /\bgraphic\s*designer\b/i,
     /\bvideo\s*editor\b/i,
     /\baccount\s*manager\b/i,
@@ -98,6 +98,28 @@ export const NEGATIVE_TITLE_PATTERNS = [
     /\bchief\s*(?:executive|financial|marketing|information|technology)\s*officer\b/i
 ];
 
+/** Return a seniority marker when the posting URL's role slug explicitly names one. */
+function seniorityMarkerFromJobUrl(jobUrl) {
+    if (!jobUrl) return null;
+    let pathname;
+    try {
+        pathname = new URL(jobUrl).pathname;
+    } catch {
+        return null;
+    }
+
+    const roleSlug = pathname.split('/').filter(Boolean)
+        .map(segment => {
+            try { return decodeURIComponent(segment); } catch { return segment; }
+        })
+        .reverse()
+        .find(segment => /(?:engineer|developer|software|backend|frontend|node|platform|full[-_ ]?stack|\bsde\b|[-_]sde\b|architect)/i.test(segment));
+    if (!roleSlug) return null;
+
+    const match = roleSlug.replace(/[._+\s]+/g, '-').match(/(?:^|-)(senior|sr|staff|principal|lead|director|vp)(?:-|$)/i);
+    return match?.[1]?.toLowerCase() ?? null;
+}
+
 /**
  * Priority taxonomy weighting: applies boost to Tier 3 score for high-priority archetypes
  */
@@ -135,6 +157,9 @@ export function titleScreening(job, options = {}) {
         const m = title.match(pat);
         if (m) rejectedKeywords.push(m[0]);
     }
+
+    const urlSeniorityMarker = seniorityMarkerFromJobUrl(job?.job_url || job?.url);
+    if (urlSeniorityMarker) rejectedKeywords.push(`job_url_seniority:${urlSeniorityMarker}`);
 
     if (rejectedKeywords.length > 0) {
         return {
@@ -687,7 +712,9 @@ export function eligibilityCheck(job, candidateFacts = null, options = {}) {
     // ── Gate 3: Experience & Seniority ─────────────────────────────────────
     const experienceRequirement = extractExperienceRequirement(job.description || '', job.title || '');
     const { value: experienceMonths, evidence: expFactIds } = thresholds.experience;
-    const { minYears, isSeniorTitle, isPreferred } = experienceRequirement;
+    const { minYears, isPreferred } = experienceRequirement;
+    const urlSeniorityMarker = seniorityMarkerFromJobUrl(job?.job_url || job?.url);
+    const isSeniorTitle = experienceRequirement.isSeniorTitle || Boolean(urlSeniorityMarker);
     let expOutcome = 'PASS';
     let expReason = 'Posting states no mandatory minimum experience';
 
@@ -697,7 +724,7 @@ export function eligibilityCheck(job, candidateFacts = null, options = {}) {
         expOutcome = belowSeniorThreshold ? 'FAIL' : 'UNKNOWN';
         expReason = belowSeniorThreshold
             ? `Verified total of ${experienceMonths} months is below the senior-title screening threshold of 36 months.`
-            : 'Senior role has no explicit mandatory experience minimum. Confirm seniority alignment.';
+            : `Senior role${urlSeniorityMarker ? ` (URL marker: ${urlSeniorityMarker})` : ''} has no explicit mandatory experience minimum. Confirm seniority alignment.`;
     } else if (minYears > 0 && !isPreferred) {
         const requiredMonths = minYears * 12;
         if (experienceMonths === null) {

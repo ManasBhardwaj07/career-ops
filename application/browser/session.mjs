@@ -19,6 +19,17 @@ import { attachBrowserSecurity } from './security.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PROFILE_DIR = resolve(__dirname, '../../data/browser_profile');
 
+export function isMatchingPortalPage(pageUrl, expectedUrl) {
+    try {
+        const current = new URL(pageUrl);
+        const expected = new URL(expectedUrl);
+        const normalizePath = value => value.replace(/\/(?:application|apply)\/?$/i, '').replace(/\/$/, '');
+        return current.origin === expected.origin && normalizePath(current.pathname) === normalizePath(expected.pathname);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Detects locally installed standard web browsers on Windows / host OS.
  * Prioritizes Google Chrome, then Microsoft Edge.
@@ -109,6 +120,11 @@ export async function createBrowserSession(options = {}) {
         allowedDomains = [],
         allowAllPublicDomains = true,
         allowedLocalOrigins = [],
+        expectedTargetId = null,
+        requireExistingPage = false,
+        reuseOpenPage = false,
+        expectedUrl = null,
+        preserveCdpPage = false,
         logger = null,
         viewport = { width: 1280, height: 900 },
         cdpUrl = process.env.CAREER_OPS_CDP_URL ?? (headless ? null : 'http://127.0.0.1:9333')
@@ -118,9 +134,24 @@ export async function createBrowserSession(options = {}) {
     const resolvedCdpUrl = cdpUrl === true ? 'http://127.0.0.1:9333' : cdpUrl;
     if (!headless && resolvedCdpUrl) {
         try {
-            const cdpBrowser = await chromium.connectOverCDP(resolvedCdpUrl, { timeout: 800 });
+            const cdpBrowser = await chromium.connectOverCDP(resolvedCdpUrl, { timeout: 5000 });
             const cdpContext = cdpBrowser.contexts()[0] || await cdpBrowser.newContext({ viewport });
-            const cdpPage = await cdpContext.newPage();
+            let reusablePage = reuseOpenPage && expectedUrl
+                ? cdpContext.pages().slice().reverse().find(page => isMatchingPortalPage(page.url(), expectedUrl))
+                : null;
+            if (expectedTargetId) {
+                reusablePage = null;
+                for (const candidate of cdpContext.pages()) {
+                    const targetSession = await cdpContext.newCDPSession(candidate);
+                    try {
+                        if ((await targetSession.send('Target.getTargetInfo')).targetInfo.targetId === expectedTargetId) reusablePage = candidate;
+                    } finally { await targetSession.detach(); }
+                    if (reusablePage) break;
+                }
+            }
+            if (requireExistingPage && !reusablePage) { await cdpBrowser.close(); throw new Error("Checkpoint tab is missing; refusing to reopen or resubmit"); }
+            let preservePage = preserveCdpPage;
+            const cdpPage = reusablePage || await cdpContext.newPage();
             if (logger) logger(`[Session] Attached to running browser via CDP (${resolvedCdpUrl})`);
 
             const security = await attachBrowserSecurity(cdpContext, {
@@ -143,6 +174,7 @@ export async function createBrowserSession(options = {}) {
                     profileDir,
                     headless: false
                 },
+                preserveForHuman() { preservePage = true; },
                 async getPage() {
                     return cdpPage;
                 },
@@ -152,16 +184,23 @@ export async function createBrowserSession(options = {}) {
                     return res;
                 },
                 async close() {
-                    // Detach without closing the user's running Chrome/Edge browser
-                    try { await cdpPage.close(); } catch {}
+                    // Keep a reviewed application tab available to a later CLI resume.
+                    // Browser.close() on this Playwright CDP connection disconnects
+                    // its transport; it does not close the already-running Edge process.
+                    if (!preservePage) {
+                        try { await cdpPage.close(); } catch {}
+                    }
+                    try { await cdpBrowser.close(); } catch {}
                 }
             };
             return cdpSession;
         } catch (err) {
+            if (requireExistingPage) throw err;
             if (logger) logger(`[Session] CDP attach (${resolvedCdpUrl}) unavailable (${err.message}); falling back to local browser launch`);
         }
     }
 
+    if (requireExistingPage) throw new Error("Checkpoint recovery requires the existing visible CDP session");
     mkdirSync(profileDir, { recursive: true });
 
     let egressProxy = null;

@@ -167,6 +167,11 @@ export async function runBoundedStage(stageName, fn, timeoutMs, logger = console
         const result = await Promise.race([fn(), timeoutPromise]);
         clearTimeout(timer);
         const duration = Date.now() - startTime;
+        if (result?.success === false) {
+            const error = result.error || result.errors?.join('; ') || 'Stage reported failure';
+            logger(`[Runner] Stage '${stageName}' failed in ${duration}ms: ${error}`);
+            return { success: false, result, error, timedOut: false, durationMs: duration };
+        }
         logger(`[Runner] Stage '${stageName}' completed in ${duration}ms`);
         return { success: true, result, timedOut: false, durationMs: duration };
     } catch (err) {
@@ -291,6 +296,9 @@ export async function runRecurringCycle({
         // Stage 1: Pipeline (Discovery -> Verify -> Dedup -> Evaluate -> Enqueue)
         updateRunnerLockStage(effectiveLockPath, 'PIPELINE');
         const pipelineResult = await runBoundedStage('pipeline', async () => {
+            // Leave time for verification, evaluation and checkpointing. The crawler
+            // resumes its saved frontier on later cycles. Manual scans keep their limits.
+            const minutes = Math.max(1, Math.floor(pipelineTimeoutMs / 60000));
             return await runUnifiedPipeline({
                 crawl: !dryRun,
                 scan: !dryRun,
@@ -299,9 +307,11 @@ export async function runRecurringCycle({
                 dedup: true,
                 evaluate: true,
                 enqueue: true,
-                limit: 20,
+                limit: Math.min(20, 5 * minutes),
                 crawlLimit: 2,
-                maxPagesPerCompany: 10,
+                maxPagesPerCompany: Math.min(10, 2 * minutes),
+                maxFeedPages: Math.min(5, minutes),
+                timeoutMs: Math.min(15000, Math.max(1000, Math.floor(pipelineTimeoutMs / 20))),
                 dryRun
             });
         }, pipelineTimeoutMs, logger);
@@ -312,7 +322,7 @@ export async function runRecurringCycle({
             alerts.push(`Pipeline stage issue: ${pipelineResult.error || 'Timed out'}`);
         } else if (pipelineResult.result) {
             const p = pipelineResult.result;
-            const crawlDiscovered = p.stages?.discovery?.crawl?.totalDiscovered || 0;
+            const crawlDiscovered = p.stages?.discovery?.crawl?.total_inserted || 0;
             const scanDiscovered = p.stages?.discovery?.scan?.insertedCount || 0;
             report.counts.discovered = crawlDiscovered + scanDiscovered;
             report.counts.verified = p.stages?.verification?.verifiedActive || 0;
@@ -354,13 +364,8 @@ export async function runRecurringCycle({
         // Stage 4: Status Sync (Recruiter Email & Outcome Synchronization)
         updateRunnerLockStage(effectiveLockPath, 'STATUS_SYNC');
         const syncResult = await runBoundedStage('status_sync', async () => {
-            const emailInboxDir = resolve('data/emails');
-            let processedEmails = 0;
-            let pendingProposals = 0;
-            if (existsSync(emailInboxDir)) {
-                // Read any unhandled JSON emails in data/emails/
-            }
-            return { processedEmails, pendingProposals, status: 'synced' };
+            const { syncRecruiterEmails } = await import('../tracking/email-ingest.mjs');
+            return syncRecruiterEmails({ db, dryRun });
         }, 15000, logger);
 
         report.stages.status_sync = syncResult;
@@ -372,7 +377,7 @@ export async function runRecurringCycle({
         // Stage 5: Threshold-based Artifact Retention Cleanup (non-fatal)
         try {
             const { cleanupArtifacts } = await import('./cleanup-artifacts.mjs');
-            const retention = cleanupArtifacts({ days: 7, maxBackups: 2, maxOutputMb: 250, apply: !dryRun, db });
+            const retention = cleanupArtifacts({ days: 7, maxBackups: 2, maxOutputMb: 250, pruneBackups: false, apply: !dryRun, db });
             report.stages.cleanup = { success: true, removed: retention.removed, reclaimedBytes: retention.reclaimedBytes };
             if (retention.removed > 0) {
                 logger(`[Runner] Retention cleanup removed ${retention.removed} stale artifacts (${Math.round(retention.reclaimedBytes / 1024)} KB)`);

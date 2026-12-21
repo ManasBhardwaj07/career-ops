@@ -168,32 +168,30 @@ async function asyncTest(name, fn) {
 // ── Part 1: Project Delta Resume Tailoring & Budget ─────────────────────────────
 console.log('--- 1. Project Delta Resume Tailoring & Budget ---');
 
-test('Fullstack variant default selects Core 3 (Project Alpha -> Project Beta -> Project Gamma)', () => {
+test('Fullstack variant selects the current Core 3 in newest-to-oldest order', () => {
     const fullstackJob = {
         title: 'Senior Fullstack Engineer',
         description: 'Building modern product features with React, Next.js, and TypeScript.'
     };
     const res = buildTailoredResumeTex({ job: fullstackJob });
     assert.strictEqual(res.variantLabel, RESUME_VARIANTS.FULLSTACK);
-    assert(res.projectOrder[0].includes('Project Alpha'), 'Expected Project Alpha first');
-    assert(res.projectOrder[1].includes('Project Beta'), 'Expected Project Beta second');
-    assert(res.projectOrder[2].includes('Project Gamma'), 'Expected Project Gamma third');
+    assert(res.projectOrder[0].includes('Project Beta'), 'Expected newest project first');
+    assert(res.projectOrder[1].includes('Project Gamma'), 'Expected second-newest project second');
+    assert(res.projectOrder[2].includes('Project Alpha'), 'Expected third-newest project third');
     assert.strictEqual(res.onePageBudgetPassed, true);
     assert(res.tex.includes('Project Beta --- Multi-Tenant API Gateway'));
 });
 
-test('Real-Time / Socket.IO JD replaces Project Beta with Project Delta', () => {
+test('Real-Time / Socket.IO JD includes the collaboration project and keeps newest-first order', () => {
     const realtimeJob = {
         title: 'Fullstack Real-Time Engineer',
         description: 'Building collaborative workspaces using React, Socket.IO, WebSockets, and Redis message channels.'
     };
     const res = buildTailoredResumeTex({ job: realtimeJob });
     assert.strictEqual(res.variantLabel, RESUME_VARIANTS.FULLSTACK);
-    // Project Beta is replaced by Project Delta; Project Alpha and Project Gamma cover the rest
-    assert(res.projectOrder[0].includes('Project Alpha'), 'Expected Project Alpha first');
-    assert(res.projectOrder[1].includes('Project Delta'), 'Expected Project Delta second');
-    assert(res.projectOrder[2].includes('Project Gamma'), 'Expected Project Gamma third');
-    assert.strictEqual(res.projectOrder.some(p => p.includes('Project Beta')), false, 'Project Beta must be replaced');
+    assert(res.projectOrder[0].includes('Project Gamma'), 'Expected newest selected project first');
+    assert(res.projectOrder[1].includes('Project Alpha'), 'Expected next-newest selected project second');
+    assert(res.projectOrder[2].includes('Project Delta'), 'Expected collaboration project third');
     assert.strictEqual(res.onePageBudgetPassed, true);
     assert(res.tex.includes('Project Delta --- Real-Time Collaboration Workspace'));
     assert(res.tex.includes('50+ concurrent users with sub-100ms synchronization latency'));
@@ -240,7 +238,7 @@ await asyncTest('Tectonic compiles Fullstack tailored resume with Project Delta 
         assert.strictEqual(result.compiled, true, `Compilation failed: ${result.compileError}`);
         assert.strictEqual(result.engine, 'tectonic');
         assert(fs.existsSync(result.pdfPath));
-        assert(result.projectOrder[1].includes('Project Delta'));
+        assert(result.projectOrder[2].includes('Project Delta'));
         assert.strictEqual(result.onePageBudgetPassed, true);
     } finally {
         if (fs.existsSync(tmpDir)) {

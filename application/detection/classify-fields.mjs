@@ -31,6 +31,7 @@ export const FIELD_CLASSIFICATIONS = {
     CURRENT_CTC: 'current_ctc',
     EXPECTED_CTC: 'expected_ctc',
     LEGAL_ATTESTATION: 'legal_attestation',
+    PREFERRED_PRONOUNS: 'preferred_pronouns',
     EEO_GENDER: 'eeo_gender',
     EEO_RACE: 'eeo_race',
     EEO_VETERAN: 'eeo_veteran',
@@ -77,6 +78,9 @@ export function classifyField(rawField) {
     }
 
     // 2. Sensitive / Legal / Work Auth questions (MANDATORY HUMAN CONFIRMATION)
+    if (/\b(?:post[- ]employment restrictions|non[- ]compete|restrictive covenants?)\b/i.test(textToMatch)) {
+        return { classification: FIELD_CLASSIFICATIONS.CUSTOM, confidence: 0.95, isSensitive: true };
+    }
     if (
         textToMatch.includes('authorized to work') ||
         textToMatch.includes('work authorization') ||
@@ -142,6 +146,9 @@ export function classifyField(rawField) {
     }
 
     // Demographic / EEO questions
+    if (textToMatch.includes('pronoun')) {
+        return { classification: FIELD_CLASSIFICATIONS.PREFERRED_PRONOUNS, confidence: 0.9, isSensitive: false };
+    }
     if (textToMatch.includes('gender') || textToMatch.includes('sex')) {
         return { classification: FIELD_CLASSIFICATIONS.EEO_GENDER, confidence: 0.9, isSensitive: true };
     }
@@ -166,10 +173,7 @@ export function classifyField(rawField) {
 
     if (
         type === 'tel' ||
-        textToMatch.includes('phone') ||
-        textToMatch.includes('mobile') ||
-        textToMatch.includes('cell') ||
-        textToMatch.includes('telephone')
+        /\b(?:phone|telephone|mobile|cell)\b/i.test(textToMatch)
     ) {
         return { classification: FIELD_CLASSIFICATIONS.PHONE, confidence: 0.95, isSensitive: false };
     }
@@ -209,11 +213,14 @@ export function classifyField(rawField) {
         /\byears\s+of\s+(?!total\b|overall\b|work\b|relevant\b|professional\b|industry\b|software\b|full[- ]?stack\b|backend\b|frontend\b|engineering\b|development\b)\w+\s+experience\b/i.test(textToMatch)
     );
 
+    const isNonWorkExpPrompt = /\b(?:interview\s+experience|adjustments|accommodations)\b/i.test(textToMatch);
     if (
-        isTotalExplicit || (
-            !isToolSpecificExp && (
-                /\b(?:total|overall|work|relevant|professional)?\s*(?:years\s+of\s+)?experience\b/i.test(textToMatch) ||
-                /\bhow\s+many\s+years\b/i.test(textToMatch)
+        !isNonWorkExpPrompt && (
+            isTotalExplicit || (
+                !isToolSpecificExp && (
+                    /\b(?:total|overall|work|relevant|professional)?\s*(?:years\s+of\s+)?experience\b/i.test(textToMatch) ||
+                    /\bhow\s+many\s+years\b/i.test(textToMatch)
+                )
             )
         )
     ) {
@@ -236,6 +243,9 @@ export function classifyField(rawField) {
         return { classification: FIELD_CLASSIFICATIONS.LOCATION, confidence: 0.85, isSensitive: false };
     }
 
+    if (type === 'ashby-yesno') {
+        return { classification: FIELD_CLASSIFICATIONS.CUSTOM, confidence: 0.9, isSensitive: false };
+    }
     // 4. Social & Portfolio Links
     if (textToMatch.includes('linkedin')) {
         return { classification: FIELD_CLASSIFICATIONS.LINKEDIN, confidence: 0.95, isSensitive: false };

@@ -1035,6 +1035,7 @@ test('Test 26b: Authorization consumed BEFORE submission and cannot be reused on
 
     // Mock page where submit throws an in-flight network crash
     const mockPage = {
+        evaluate: async () => ({ blocked: false, status: 'CLEAR' }),
         click: async () => {
             throw new Error('Connection reset by peer during submit click');
         }
@@ -1147,7 +1148,7 @@ test('Test 28e: Export failure leaves SQLite confirmation intact and can be retr
     // Simulate an export attempt with invalid disk path
     let caught = false;
     try {
-        exportApplicationsMarkdown({ outputPath: 'Z:\\invalid_nonexistent_directory\\apps.md' });
+        exportApplicationsMarkdown({ outputPath: resolve(''), writeDisk: true });
     } catch (err) {
         caught = true;
     }

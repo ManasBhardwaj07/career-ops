@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimeCandidateIdentity } from '../../resume/validate-pdf.mjs';
+import { isVerifiedFact } from '../../config/candidate-profile.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_NARRATIVES_PATH = path.resolve(__dirname, '../../config/candidate-narratives.json');
@@ -272,7 +273,7 @@ export function getAnswerForIntent(db, intentKey, {
  * @param {object} [options]
  * @returns {object} { content, scoped_key, requires_confirmation }
  */
-export function generatePerJdAnswer(intentKey, job = {}, { maxLength = null } = {}) {
+export function generatePerJdAnswer(intentKey, job = {}, { maxLength = null, candidateFacts = [] } = {}) {
     const company = job.company_name || 'your company';
     const title = job.title || 'Software Engineer';
     const candIdentity = resolveRuntimeCandidateIdentity();
@@ -282,9 +283,14 @@ export function generatePerJdAnswer(intentKey, job = {}, { maxLength = null } = 
     const scopedKey = job.id ? `job:${job.id}:${intentKey}` : `jd_custom:${intentKey}`;
 
     if (intentKey === CANONICAL_INTENTS.WHY_COMPANY) {
-        content = `I am specifically excited to apply to ${company} because of your focus on building resilient software products. With verified software engineering experience building microservices and web applications, I am confident I can contribute directly to ${company}'s engineering initiatives.`;
+        content = `I’m interested in the ${title} role at ${company} and would welcome a conversation about the team's priorities.`;
     } else if (intentKey === CANONICAL_INTENTS.COVER_LETTER) {
-        content = `Dear ${company} Hiring Team,\n\nI am writing to express my strong interest in the ${title} position at ${company}. As a Software Engineer with verified experience building full-stack applications, I specialize in building robust backend services and responsive frontends.\n\nI am an immediate joiner with zero notice period, ready to take ownership of features and deliver measurable impact for ${company}.\n\nSincerely,\n${candName}`;
+        const description = String(job.description || '').toLowerCase();
+        const skills = candidateFacts.filter(f => isVerifiedFact(f) && f.category === 'skill' && f.value)
+            .filter(f => [f.identifier, f.value].some(s => s && description.includes(String(s).toLowerCase())))
+            .map(f => f.value).slice(0, 4);
+        const focus = skills.length ? ` My background includes ${new Intl.ListFormat('en').format(skills)}.` : '';
+        content = `Dear ${company} Hiring Team,\n\nI’m applying for the ${title} position at ${company}.${focus}\n\nI’d welcome the opportunity to walk you through the projects in my resume and discuss how I would approach the problems your team is working on. Thank you for considering my application.\n\nSincerely,\n${candName}`;
     } else {
         // Fall back to medium template content
         const template = CANONICAL_ANSWER_TEMPLATES.find(t => t.intent_key === intentKey && t.variant_length === 'medium');

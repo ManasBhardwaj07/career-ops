@@ -26,7 +26,7 @@ import {
     truncateAtWordBoundary,
     generatePerJdAnswer
 } from './application/answers/bank.mjs';
-import { mapFieldsToCandidateData } from './application/autofill/answer-mapper.mjs';
+import { detectIntentFromField, mapFieldsToCandidateData } from './application/autofill/answer-mapper.mjs';
 
 // Enforce test isolation flag
 process.env.CAREER_OPS_TEST = '1';
@@ -325,6 +325,32 @@ runTest('All facts mentioned in templates trace strictly to candidate ground tru
 
 console.log('\n--- 5. Review Gating & Sensitive Fields (R18) ---');
 
+runTest('Past last-working-day question never falls back to immediate availability prose', () => {
+    const field = {
+        name: 'last_working_day',
+        label: 'What was your last working day in the previous organisation?',
+        type: 'text',
+        classification: 'notice_period',
+        required: true
+    };
+    assert.strictEqual(detectIntentFromField(field), 'last_working_day');
+    const mapped = mapFieldsToCandidateData([field], { db: testDb, candidateFacts: [] });
+    assert.strictEqual(mapped.canAutoProceed, false);
+    assert.strictEqual(mapped.mappings[0].mappedValue, null);
+    assert.strictEqual(mapped.mappings[0].status, 'needs_user_input');
+});
+
+runTest('Previous employment dates exclude generic notice and unconfirmed date answers', () => {
+    const field = { name: 'availability', label: 'Date of leaving previous employer', type: 'text', classification: 'notice_period', required: true };
+    const candidateAnswers = [
+        { question_key: 'availability', answer_value: 'Immediately', confirmed_by_user: 1 },
+        { question_key: 'last_working_day', answer_value: '2024-05-01', confidence: 1, confirmed_by_user: 0 }
+    ];
+    assert.equal(mapFieldsToCandidateData([field], { db: testDb, candidateAnswers }).canAutoProceed, false);
+    candidateAnswers[1].confirmed_by_user = 1;
+    assert.equal(mapFieldsToCandidateData([field], { db: testDb, candidateAnswers }).mappings[0].mappedValue, '2024-05-01');
+});
+
 runTest('Current CTC and Expected CTC are marked sensitive', () => {
     const currentCtcVariants = CANONICAL_ANSWER_TEMPLATES.filter(t => t.intent_key === CANONICAL_INTENTS.CURRENT_CTC);
     for (const v of currentCtcVariants) {
@@ -334,6 +360,22 @@ runTest('Current CTC and Expected CTC are marked sensitive', () => {
     for (const v of expectedCtcVariants) {
         assert.strictEqual(v.sensitive, 1);
     }
+});
+
+runTest('Country-specific authorization cannot fall back to a general bank paragraph', () => {
+    const field = { label: 'Are you authorized to work in France?', classification: 'work_authorization', required: true, isSensitive: true };
+    const result = mapFieldsToCandidateData([field], { db: testDb });
+    assert.strictEqual(result.mappings[0].mappedValue, null);
+    assert.strictEqual(result.canAutoProceed, false);
+});
+
+runTest('Cover letter drafts exclude unverified skills and stale availability claims', () => {
+    const draft = generatePerJdAnswer(CANONICAL_INTENTS.COVER_LETTER, { title: 'Developer', description: 'SyntheticA and SyntheticB' }, {
+        candidateFacts: [{ category: 'skill', value: 'SyntheticA', verified: true }, { category: 'skill', value: 'SyntheticB', verified: false }]
+    });
+    assert(draft.content.includes('SyntheticA'));
+    assert(!/SyntheticB|immediate|notice period/i.test(draft.content));
+    assert(draft.requires_confirmation);
 });
 
 runTest('Unconfirmed sensitive answers are filtered when confirmedOnly is true', () => {

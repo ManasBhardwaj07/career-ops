@@ -23,6 +23,7 @@ import {
 const FOREIGN_COUNTRY_REGEX = /\b(?:us|u\.s\.|usa|united states|uk|united kingdom|england|canada|eu|europe|european union|france|french|germany|german|spain|italy|netherlands|ireland|sweden|switzerland|poland|singapore|australia|new zealand|japan|uae|dubai|brazil|mexico)\b/i;
 const FOREIGN_CURRENCY_REGEX = /\b(?:eur|euro|euros|usd|gbp|cad|aud|sgd|aed|chf|jpy|pln|sek|brl)\b|[€$£¥]/i;
 const INDIAN_CURRENCY_REGEX = /\b(?:inr|lpa|lakhs?|crores?|rupees?)\b|₹/i;
+const LAST_WORKING_DAY_INTENT = 'last_working_day';
 
 function normalizeQuestionSignature(text = '') {
     const stopWords = new Set([
@@ -59,8 +60,10 @@ export function detectIntentFromField(field = {}) {
     if (/\b(?:expected|desired|target)\s*(?:ctc|salary|compensation|pay)\b/i.test(txt)) {
         return CANONICAL_INTENTS.EXPECTED_CTC;
     }
-    // Date fields asking for earliest start / last working day map to availability_date, not text notice_period
-    if (field.type === 'date' || txt.includes('last working day')) {
+    // A past last-working-day question is distinct from future availability or notice period.
+    if (/\b(?:last working (?:day|date)|last day (?:of|at) (?:work|employment)|date of (?:leaving|relieving)|employment end date|previous (?:job|employer|employment) end date)\b/i.test(txt.replace(/[-_\s]+/g, ' '))) return LAST_WORKING_DAY_INTENT;
+    // Date fields asking for earliest start map to availability_date, not text notice_period.
+    if (field.type === 'date') {
         if (txt.includes('start') || txt.includes('join') || txt.includes('availab')) {
             return CANONICAL_INTENTS.AVAILABILITY_DATE;
         }
@@ -97,6 +100,7 @@ export function buildCandidateFactProfile(candidateFacts = []) {
         email: null,
         phone: null,
         location: null,
+        pronouns: null,
         country: null,
         linkedin: null,
         github: null,
@@ -111,6 +115,7 @@ export function buildCandidateFactProfile(candidateFacts = []) {
         totalExperienceMonths: null,
         totalExperienceYears: null,
         noticePeriodDays: null,
+        lastWorkingDay: null,
         expectedCtcLpa: null,
         expectedCtcInr: null,
         currentCtcLpa: null,
@@ -128,6 +133,7 @@ export function buildCandidateFactProfile(candidateFacts = []) {
         if (f.identifier === 'contact-email' || f.identifier === 'email') profile.email = f.value;
         if (f.identifier === 'contact-phone' || f.identifier === 'phone') profile.phone = f.value;
         if (f.identifier === 'contact-location' || f.identifier === 'location') profile.location = f.value;
+        if (f.identifier === 'preferred_pronouns' || f.identifier === 'pronouns') profile.pronouns = f.value;
         if (f.identifier === 'contact-country' || f.identifier === 'country') profile.country = f.value;
         if (f.identifier === 'link-linkedin' || f.identifier === 'linkedin') profile.linkedin = f.value;
         if (f.identifier === 'link-github' || f.identifier === 'github') profile.github = f.value;
@@ -147,6 +153,7 @@ export function buildCandidateFactProfile(candidateFacts = []) {
         if (f.identifier === 'total_experience_months' || f.identifier === 'total_months') profile.totalExperienceMonths = Number(f.value);
         if (f.identifier === 'total_experience_years' || f.identifier === 'total_years') profile.totalExperienceYears = Number(f.value);
         if (f.identifier === 'notice_period_days') profile.noticePeriodDays = Number(f.value);
+        if (['last_working_day', 'last-working-day'].includes(f.identifier)) profile.lastWorkingDay = f.value;
         if (f.identifier === 'expected_ctc_lpa') profile.expectedCtcLpa = Number(f.value);
         if (f.identifier === 'expected_ctc_exact_inr') profile.expectedCtcInr = Number(f.value);
         if (f.identifier === 'current_ctc_lpa') profile.currentCtcLpa = Number(f.value);
@@ -159,6 +166,13 @@ export function buildCandidateFactProfile(candidateFacts = []) {
     // Earlier profiles take precedence per field. Missing or unverified entries fall through.
     for (const local of loadCandidateProfiles()) {
         const identity = local.identity || local.candidate || {};
+        profile.selfIdentification ??= {};
+        for (const key of ['gender', 'race_ethnicity', 'hispanic_latino', 'veteran_status']) {
+            const answer = local.sensitive?.[key];
+            if (answer?.verified === true && answer.reusable === true && answer.is_sensitive === true) {
+                profile.selfIdentification[key] ||= profileValue(answer);
+            }
+        }
         profile.fullName ||= profileValue(identity.full_name);
         profile.firstName ||= profileValue(identity.first_name);
         profile.lastName ||= profileValue(identity.last_name);
@@ -172,6 +186,10 @@ export function buildCandidateFactProfile(candidateFacts = []) {
             const state = profileValue(identity.current_state) || profileValue(identity.address?.region);
             profile.location = [city, state, country].filter(Boolean).join(', ') || null;
         }
+        if (!profile.country && profile.location && /\bindia\b/i.test(profile.location)) {
+            profile.country = 'India';
+        }
+        profile.pronouns ||= profileValue(identity.preferred_pronouns) || profileValue(identity.pronouns);
         if (profile.workAuthIndia === null) {
             const wa = profileValue(identity.work_authorization_india);
             if (typeof wa === 'boolean') profile.workAuthIndia = wa;
@@ -307,7 +325,7 @@ export function validateSemanticCompatibility(field, mappedValue, source) {
     }
 
     // 3. Prohibit Experience values for Location questions
-    const isExperienceSource = sourceStr.includes('experience') || sourceStr.includes('exp_');
+    const isExperienceSource = /^(?:candidate_facts:(?:experience|total_experience|exp_)|answer_bank:ans_total_experience)/.test(sourceStr);
     const isLocationQuestion = /\b(?:city|address|location|state|country|postal|zip)\b/i.test(labelAndName) && !isExperienceQuestion;
     if (isExperienceSource && isLocationQuestion) {
         return {
@@ -398,7 +416,7 @@ export function mapFieldsToCandidateData(detectedFields = [], {
     const globalSignatureMap = new Map();
 
     for (const a of candidateAnswers) {
-        if (!a.confirmed_by_user && a.confidence < 0.9) continue;
+        if (!a.confirmed_by_user) continue;
 
         if (a.question_key.startsWith('app:')) {
             if (applicationId && a.question_key.startsWith(`app:${applicationId}:`)) {
@@ -439,14 +457,19 @@ export function mapFieldsToCandidateData(detectedFields = [], {
         }
 
         // 0. Check application-scoped answers first (explicit user answers for this application)
-        const keyCandidates = [
+        const pastDate = detectIntentFromField(field) === LAST_WORKING_DAY_INTENT;
+        const keyCandidates = (pastDate ? [field.label, LAST_WORKING_DAY_INTENT] : [
             field.name,
             field.id,
             field.label,
             typeof field.classification === 'string' ? field.classification : field.classification?.classification
-        ].filter(Boolean).map(s => String(s).toLowerCase().trim());
+        ]).filter(Boolean).map(s => String(s).toLowerCase().trim());
 
-        for (const key of keyCandidates) {
+        const appKeys = pastDate ? [field.name, field.id, ...keyCandidates].filter(Boolean)
+            .map(k => k.toLowerCase()).filter(k => !/^(?:availability(?:_date)?|notice_period)$/.test(k))
+            : field.classification?.startsWith?.('eeo_') ? [field.label, field.id, field.name].filter(Boolean).map(k => k.toLowerCase())
+            : keyCandidates;
+        for (const key of appKeys) {
             if (appAnswersMap.has(key)) {
                 const ans = appAnswersMap.get(key);
                 mappedValue = ans.answer_value;
@@ -456,8 +479,28 @@ export function mapFieldsToCandidateData(detectedFields = [], {
             }
         }
 
+        // Only reuse explicitly opted-in self-identification on equivalent questions.
+        // A race category is never the answer to a Hispanic/Latino yes-no question.
+        const eeo = field.classification?.startsWith?.('eeo_');
+        if (!mappedValue && eeo) {
+            const label = (field.label || '').replace(/[?*:]\s*$/, '').trim();
+            let key;
+            if (field.classification === 'eeo_gender' && /^gender$/i.test(label)) key = 'gender';
+            if (field.classification === 'eeo_veteran' && /^(?:protected )?veteran status$/i.test(label)) key = 'veteran_status';
+            if (field.classification === 'eeo_race') {
+                if (/^are you hispanic\s*(?:\/|or)\s*latino$/i.test(label)) key = 'hispanic_latino';
+                if (/^(?:race|please identify your race)$/i.test(label)) key = 'race_ethnicity';
+            }
+            const answer = profile.selfIdentification?.[key];
+            if (answer && (!field.options?.length || field.options.some(o => (o.label || o.text || o) === answer))) {
+                mappedValue = answer;
+                source = `profile:sensitive.${key}`;
+                status = 'mapped';
+            }
+        }
+
         // 1. Direct verified identity mappings
-        if (!mappedValue) {
+        if (!mappedValue && !pastDate) {
             switch (field.classification) {
                 case FIELD_CLASSIFICATIONS.FIRST_NAME:
                     if (profile.firstName) {
@@ -543,6 +586,9 @@ export function mapFieldsToCandidateData(detectedFields = [], {
                         source = 'candidate_facts:education';
                     }
                     break;
+                case FIELD_CLASSIFICATIONS.COVER_LETTER:
+                    if (field.type === 'file') status = 'pending_upload';
+                    break;
                 case FIELD_CLASSIFICATIONS.RESUME:
                     if (resumePath) {
                         mappedValue = resumePath;
@@ -597,10 +643,16 @@ export function mapFieldsToCandidateData(detectedFields = [], {
                     }
                     break;
                 }
+                case FIELD_CLASSIFICATIONS.PREFERRED_PRONOUNS:
+                    if (profile.pronouns) {
+                        mappedValue = profile.pronouns;
+                        source = 'candidate_facts:preferred_pronouns';
+                    }
+                    break;
                 case FIELD_CLASSIFICATIONS.WORK_AUTHORIZATION: {
                     const labelLower = `${field.label || ''} ${field.name || ''}`.toLowerCase();
                     const mentionsForeign = FOREIGN_COUNTRY_REGEX.test(labelLower);
-                    if (!mentionsForeign && (labelLower.includes('india') || profile.country === 'India') && profile.workAuthIndia === true) {
+                    if (!mentionsForeign && (labelLower.includes('india') || profile.country === 'India' || labelLower.includes('where you are based')) && profile.workAuthIndia === true) {
                         mappedValue = 'Yes';
                         source = 'candidate_facts:work_authorization_india';
                     }
@@ -690,8 +742,14 @@ export function mapFieldsToCandidateData(detectedFields = [], {
             }
         }
 
+        if (!mappedValue && detectIntentFromField(field) === LAST_WORKING_DAY_INTENT && profile.lastWorkingDay) {
+            mappedValue = profile.lastWorkingDay;
+            source = 'candidate_facts:last_working_day';
+            status = 'mapped';
+        }
+
         // 2. Check candidate_answers for confirmed global custom or sensitive answers
-        if (!mappedValue) {
+        if (!mappedValue && !eeo && field.classification !== FIELD_CLASSIFICATIONS.COVER_LETTER) {
             for (const key of keyCandidates) {
                 if (globalAnswersMap.has(key)) {
                     const ans = globalAnswersMap.get(key);
@@ -701,7 +759,7 @@ export function mapFieldsToCandidateData(detectedFields = [], {
                     break;
                 }
             }
-            if (!mappedValue && field.label) {
+            if (!mappedValue && !pastDate && field.label) {
                 const sig = normalizeQuestionSignature(field.label);
                 if (sig && globalSignatureMap.has(sig)) {
                     const ans = globalSignatureMap.get(sig);
@@ -713,17 +771,24 @@ export function mapFieldsToCandidateData(detectedFields = [], {
         }
 
         // 2.5. Check answer_bank for canonical intents if db is available
-        if (!mappedValue && db) {
+        if (!mappedValue && db && !pastDate && !eeo && field.type !== 'ashby-yesno' &&
+            field.classification !== FIELD_CLASSIFICATIONS.COVER_LETTER) {
             const detectedIntent = detectIntentFromField(field);
-            if (detectedIntent) {
+            // A generic paragraph cannot establish a date, country-specific legal
+            // eligibility, relocation consent, or permission to reuse a cover letter.
+            if (detectedIntent && ![CANONICAL_INTENTS.WORK_AUTH, CANONICAL_INTENTS.RELOCATE,
+                CANONICAL_INTENTS.NOTICE_PERIOD, CANONICAL_INTENTS.AVAILABILITY_DATE,
+                CANONICAL_INTENTS.COVER_LETTER].includes(detectedIntent)) {
                 const ans = getAnswerForIntent(db, detectedIntent, {
                     maxLength: field.maxLength || null,
                     applicationId
                 });
                 if (ans) {
-                    if (ans.sensitive && !ans.confirmed_by_user) {
+                    const staleImmediate = profile.noticePeriodDays > 0 &&
+                        /\b(?:immediate(?:ly)?(?: available| joiner)?|(?:zero|0) days? notice)\b/i.test(ans.content);
+                    if (!ans.confirmed_by_user || !ans.content?.trim() || staleImmediate) {
                         status = 'needs_user_input';
-                        reason = `Sensitive intent "${detectedIntent}" requires user confirmation before autofill`;
+                        reason = `Sensitive or conflicting answer for "${detectedIntent}" requires user confirmation`;
                     } else {
                         mappedValue = ans.content;
                         source = ans.source;
@@ -756,7 +821,7 @@ export function mapFieldsToCandidateData(detectedFields = [], {
         }
 
         // 4. Handle required but unmapped fields
-        if (status === 'unmapped') {
+        if (status === 'unmapped' || (status === 'needs_user_input' && field.required && !field.isSensitive)) {
             if (field.required) {
                 status = 'needs_user_input';
                 reason = `Required field "${field.label || field.name}" has no verified candidate answer`;

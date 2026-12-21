@@ -289,19 +289,22 @@ export async function attachCoverLetter(page, { pdfPath, selector = null, logger
     }
 
     const deadline = Date.now() + 8000;
+    let verified = false;
     while (Date.now() < deadline) {
         const ready = await page.evaluate(({ sel, expectedName }) => {
             const inp = document.querySelector(sel);
+            if (inp?.files?.[0]?.name === expectedName && inp.files[0].size > 0) return true;
             const container = inp?.closest('fieldset, .field, [class*="field"], [class*="upload"], [class*="file"]') || inp?.parentElement?.parentElement || inp?.parentElement;
             const containerText = (container?.innerText || '').toLowerCase();
             if (containerText.includes(expectedName.toLowerCase())) return true;
-            const previewEl = (container || document).querySelector('.file-upload__filename, [class*="filename"], [class*="file-name"], .upload-preview');
-            return Boolean(previewEl && previewEl.innerText.includes(expectedName));
+            const previews = document.querySelectorAll('.file-upload__filename, [class*="filename"], [class*="file-name"], .upload-preview');
+            return [...previews].some(el => el.innerText.includes(expectedName));
         }, { sel: targetSelector, expectedName: fileName });
-        if (ready) break;
+        if (ready) { verified = true; break; }
         await page.waitForTimeout(400);
     }
 
+    if (!verified) return { success: false, error: 'Cover letter upload could not be verified' };
     if (logger) logger(`[Cover Letter Attached] ${fileName} -> ${targetSelector}`);
     return { success: true, pdfPath, fileName, targetSelector };
 }

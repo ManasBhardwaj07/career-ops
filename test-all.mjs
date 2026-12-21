@@ -14,6 +14,8 @@
 import { execSync, execFileSync } from 'child_process';
 import { readFileSync, existsSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
+import { tmpdir } from 'os';
+import { rmSync } from 'fs';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -141,7 +143,9 @@ try {
 
 if (!QUICK) {
   console.log('\n4. Dashboard build');
-  const goBuild = run('cd dashboard && go build -o /tmp/career-dashboard-test . 2>&1');
+  const binary = join(tmpdir(), `career-dashboard-test-${process.pid}.exe`);
+  const goBuild = run('go', ['build', '-o', binary, '.'], { cwd: join(ROOT, 'dashboard'), timeout: 180000 });
+  rmSync(binary, { force: true });
   if (goBuild !== null) {
     pass('Dashboard compiles');
   } else {

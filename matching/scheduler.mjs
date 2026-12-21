@@ -318,6 +318,7 @@ export async function runUnifiedPipeline({
     limit = 20,
     crawlLimit = null,
     maxPagesPerCompany = null,
+    maxFeedPages = null,
     companyId = null,
     dryRun = false,
     pilotOnly = false,
@@ -364,6 +365,7 @@ export async function runUnifiedPipeline({
                     filterSource,
                     feedsOnly,
                     includeFeeds,
+                    maxFeedPages,
                     fetchFn,
                     timeoutMs
                 });

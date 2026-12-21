@@ -1,3 +1,5 @@
+import { detectHumanVerification } from '../browser/challenge-detector.mjs';
+import { saveHumanCheckpoint } from '../browser/human-checkpoint.mjs';
 /**
  * application/submission/submit.mjs — Controlled Application Submitter
  *
@@ -63,13 +65,8 @@ export async function submitApplication(page, {
     }
 
     // Locate the submit control before consuming authorization.
-    if (await hasVisibleCaptcha(page)) {
-        return {
-            status: APPLICATION_STATES.NEEDS_USER_INPUT,
-            blockedBy: 'CAPTCHA',
-            reason: 'A CAPTCHA is already visible. Applicant verification is required.'
-        };
-    }
+    const verification = await detectHumanVerification(page);
+    if (verification.blocked) return saveHumanCheckpoint(page, application.id, verification);
     const submitBtn = await adapter.findSubmitButton(page);
     if (!submitBtn) {
         throw new Error('Submit button could not be located on page');
@@ -107,6 +104,7 @@ export async function submitApplication(page, {
 
     try {
         if (logger) logger(`[Submitting] Clicking submit button: ${submitBtn.selector}`);
+        await saveHumanCheckpoint(page, application.id, { status: 'SUBMITTING', reason: 'Authorized submission about to execute' }, { submitAttempted: true, authorizationId: activeAuth.id, persistOnly: true });
         await clickAuthorizedSubmit(page, submitBtn.selector);
 
         // 6. Confirm Outcome
@@ -189,6 +187,7 @@ export async function submitApplication(page, {
                 execution_metadata_json: existingMeta
             });
 
+            await saveHumanCheckpoint(page, application.id, { status: outcome.blockedBy || 'UNABLE_TO_VERIFY', provider: outcome.provider, reason: outcome.reason }, { submitAttempted: true, authorizationId: activeAuth.id, screenshotPath: outcome.receiptScreenshotPath });
             return {
                 status: APPLICATION_STATES.UNCERTAIN_OUTCOME,
                 ...(outcome.blockedBy ? { blockedBy: outcome.blockedBy } : {}),
@@ -209,6 +208,7 @@ export async function submitApplication(page, {
             error_details: err.message
         });
 
+        await saveHumanCheckpoint(page, application.id, { status: 'UNABLE_TO_VERIFY', reason: err.message }, { submitAttempted: true, authorizationId: activeAuth.id });
         return {
             status: APPLICATION_STATES.UNCERTAIN_OUTCOME,
             reason: `In-flight browser crash or network error: ${err.message}`

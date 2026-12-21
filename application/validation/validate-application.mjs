@@ -37,7 +37,7 @@ export async function validateApplication(page, {
 
         if (field.required) {
             if (field.type === 'file') {
-                if (!resumeAttached) {
+                if (field.classification === 'cover_letter' ? field.source !== 'cover_letter:verified_upload' : !resumeAttached) {
                     errors.push(`Required file upload (${field.label || 'Resume'}) is not attached`);
                 }
             } else if (!field.mappedValue || field.status !== 'mapped') {
@@ -76,12 +76,16 @@ export async function validateApplication(page, {
                 };
             });
 
-            if (!domCheck.valid && domCheck.inputErrors) {
-                domCheck.inputErrors.forEach(err => {
-                    errors.push(`DOM validation failed for ${err.name}: ${err.msg}`);
-                });
+            if (!domCheck.valid) {
+                for (const err of domCheck.inputErrors || []) {
+                    errors.push(`DOM validation failed for ${err.name || 'field'}: ${err.message || err.msg}`);
+                }
+                errors.push(...(domCheck.bannerErrors || []));
+                if (!errors.length) errors.push('The portal could not validate the form');
             }
-        } catch {}
+        } catch (err) {
+            errors.push(`Unable to verify form: ${err.message}`);
+        }
     }
 
     return {

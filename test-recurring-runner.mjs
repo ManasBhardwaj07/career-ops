@@ -311,6 +311,15 @@ await runTestCase('Case 6: Human checkpoint pauses apps at READY_FOR_REVIEW / NE
     assert.strictEqual(finalApp.recruitment_outcome, null);
 });
 
+await runTestCase('A resolved pipeline with database errors is a failed stage', async () => {
+    const stage = await runBoundedStage('pipeline', async () => ({
+        success: false, errors: ['Database read failed']
+    }), 1000, () => {});
+    assert.strictEqual(stage.success, false);
+    assert.strictEqual(stage.timedOut, false);
+    assert.strictEqual(stage.error, 'Database read failed');
+});
+
 // ── Case 7: High NEEDS_USER_INPUT count (> 5) raises alert in report ───
 await runTestCase('Case 7: High NEEDS_USER_INPUT count (> 5) raises alert in cycle report', async () => {
     const db = getDb();

@@ -27,6 +27,7 @@
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import yaml from 'js-yaml';
+import { titleScreening } from './matching/pipeline.mjs';
 import {
     getDb,
     closeDb,
@@ -291,7 +292,7 @@ function persistDiscoveredJobs(jobs, { dryRun, titleFilter, resolveEmployer = fa
             }
         }
 
-        const isEligible = titleFilter(targetJob.title);
+        const isEligible = titleFilter(targetJob.title) && titleScreening(targetJob).passed;
         if (isEligible) {
             eligible++;
         }
@@ -318,6 +319,7 @@ export async function runScanner({
     filterSource = null,
     feedsOnly = false,
     includeFeeds = true,
+    maxFeedPages = null,
     atsOnly = false,
     forceRateLimit = false,
     fetchFn = fetch,
@@ -634,6 +636,7 @@ export async function runScanner({
 
         const fetchResult = await reg.fetcher({
             ...(feedCfg.options || {}),
+            ...(maxFeedPages ? { maxPages: Math.min(feedCfg.options?.maxPages ?? maxFeedPages, maxFeedPages) } : {}),
             fetchFn,
             timeoutMs
         });
@@ -757,18 +760,16 @@ export async function runScanner({
             let eligible = 0;
             for (const job of jobs) {
                 const title = job.title || job.roleTitle || '';
-                const isEligible = titleFilter(title);
+                const isEligible = titleFilter(title) && titleScreening({ ...job, title }).passed;
                 if (isEligible) eligible++;
                 if (!dryRun && job.id && job.job_url) {
                     const existingEval = getJobEvaluation(job.id);
-                    if (!existingEval) {
+                    if (!existingEval || (!isEligible && !existingEval.eval_details_json && existingEval.recommendation === 'CONSIDER')) {
                         upsertJobEvaluation({
                             job_id: job.id,
                             recommendation: isEligible ? 'CONSIDER' : 'DO_NOT_APPLY',
-                            overall_fit: isEligible ? 0.5 : 0.0,
-                            rationale: isEligible
-                                ? `Startup ecosystem title match (${provider})`
-                                : `Excluded by title filter during ${provider} scan`
+                            match_score: isEligible ? 0.5 : 0.0,
+                            eval_details_json: { title_matched: isEligible, provider }
                         });
                     }
                 }

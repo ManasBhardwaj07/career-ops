@@ -7,5 +7,5 @@ if not exist "%EDGE_EXE%" (
     echo Microsoft Edge executable not found.
     exit /b 1
 )
-start "" "%EDGE_EXE%" --remote-debugging-port=9333 --user-data-dir="%LOCALAPPDATA%\Microsoft\Edge\User Data" --profile-directory="Default"
-echo Microsoft Edge (MANASH - Default profile) launched with CDP on http://127.0.0.1:9333
+start "" "%EDGE_EXE%" --remote-debugging-port=9333 --user-data-dir="%~dp0..\data\browser_profile" --profile-directory="Default"
+echo Microsoft Edge (Career-Ops persistent profile) launched with CDP on http://127.0.0.1:9333

@@ -125,6 +125,26 @@ export async function fillApplicationFields(page, mappedFields = [], options = {
         const groupKey = fieldName ? `name:${fieldName}` : (selector || field.id);
 
         try {
+            if (type === 'ashby-yesno') {
+                const choice = val.trim().toLowerCase();
+                if (!['yes', 'no'].includes(choice)) throw new Error('Explicit Yes or No required');
+                const group = page.locator('.ashby-application-form-input-yesno').filter({ has: page.locator(selector) });
+                const button = group.locator('button[data-option="' + choice + '"][aria-pressed]');
+                if (await button.count() !== 1 || !await button.isVisible() ||
+                    (await button.innerText()).trim().toLowerCase() !== choice ||
+                    await button.getAttribute('type') === 'submit') throw new Error('Unverified Yes/No control');
+                if (await button.getAttribute('aria-pressed') !== 'true') {
+                    // These options may default to submit inside forms. Require the staging lock.
+                    if (!await button.evaluate(el => el.type === 'button' || Boolean(window[Symbol.for('career-ops.submit-lock')]))) {
+                        throw new Error('Staging lock required for implicit form buttons');
+                    }
+                    await button.click();
+                }
+                if (await button.getAttribute('aria-pressed') !== 'true' ||
+                    await group.locator('button[aria-pressed="true"]').count() !== 1) throw new Error('Choice was not verified');
+                fillResults.push({ selector, classification: field.classification, value: val, success: true, reReadVerified: true });
+                continue;
+            }
             if (type === 'radio') {
                 if (handledRadioGroups.has(groupKey)) {
                     // Radio group was already populated by a matching choice
@@ -280,32 +300,40 @@ export async function fillApplicationFields(page, mappedFields = [], options = {
                     await page.uncheck(selector);
                 }
             } else {
-                // Check if this is an ARIA combobox (e.g. React-Select Country dropdown on Greenhouse)
+                // Check if this is an ARIA combobox (e.g. React-Select Country dropdown on Greenhouse or Ashby Location)
                 const isCombobox = await el.evaluate(node =>
                     node.getAttribute('role') === 'combobox' ||
                     node.hasAttribute('aria-autocomplete') ||
-                    node.getAttribute('aria-haspopup') === 'listbox'
+                    node.getAttribute('aria-haspopup') === 'listbox' ||
+                    Boolean(node.closest('[role="combobox"], [class*="autocomplete"], [class*="select"]')) ||
+                    /start typing/i.test(node.getAttribute('placeholder') || '')
                 );
 
                 if (isCombobox) {
                     await el.click();
                     await page.fill(selector, val);
-                    await page.waitForTimeout(350);
-                    const optionClicked = await page.evaluate((targetVal) => {
+                    await page.waitForSelector('[role="option"], [role="listbox"] [role="option"], [class*="option"]', { timeout: 2500 }).catch(() => {});
+                    await page.waitForTimeout(250);
+                    const optionClicked = await page.evaluate(({ targetVal, exact }) => {
                         const lower = targetVal.toLowerCase().trim();
-                        const options = Array.from(document.querySelectorAll('[role="option"], [class*="option"]'));
+                        const tokens = lower.split(/[,\s]+/).map(t => t.trim()).filter(t => t.length >= 3);
+                        const options = Array.from(document.querySelectorAll('[role="option"], [class*="option"]')).filter(el => el.getClientRects().length);
                         const match = options.find(opt => {
                             const txt = (opt.innerText || '').toLowerCase().trim();
-                            return txt === lower || txt.startsWith(lower + ' ') || txt.startsWith(lower + '(') || txt.includes(lower);
-                        });
+                            return txt === lower || (!exact && (txt.startsWith(lower + ' ') || txt.startsWith(lower + '(') || txt.includes(lower)));
+                        }) || (!exact && tokens.length > 1 ? options.find(opt => {
+                            const txt = (opt.innerText || '').toLowerCase().trim();
+                            return tokens.every(tok => txt.includes(tok));
+                        }) : null);
                         if (match) {
                             match.click();
                             return true;
                         }
                         return false;
-                    }, val);
+                    }, { targetVal: val, exact: Boolean(field.isSensitive) });
                     if (!optionClicked) {
-                        await el.press('Enter').catch(() => {});
+                        await el.press('Escape');
+                        throw new Error('No matching dropdown option');
                     }
                 } else {
                     // Text, email, tel, textarea

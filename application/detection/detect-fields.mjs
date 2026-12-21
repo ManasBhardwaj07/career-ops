@@ -23,6 +23,17 @@ export async function detectFields(page) {
         const elements = Array.from(document.querySelectorAll(selectorQuery));
 
         elements.forEach((el, index) => {
+            const group = el.closest('.ashby-application-form-input-yesno');
+            if (group && el.type === 'checkbox' && el.name && group.getClientRects().length) {
+                const label = group.parentElement.querySelector('label, legend, [class*="label"]')?.innerText.trim() || el.getAttribute('aria-label') || '';
+                results.push({
+                    index, type: 'ashby-yesno', name: el.name, id: el.id, label,
+                    selector: 'input[type="checkbox"][name="' + CSS.escape(el.name) + '"]',
+                    required: el.required || group.getAttribute('aria-required') === 'true' || label.includes('*'),
+                    options: ['Yes', 'No'], currentValue: group.querySelector('button[aria-pressed="true"]')?.innerText || ''
+                });
+                return;
+            }
             // Check visibility (unless hidden input)
             const style = window.getComputedStyle(el);
             const isVisible = el.type === 'hidden' || (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0' && el.offsetWidth > 0);
@@ -68,6 +79,17 @@ export async function detectFields(page) {
                 const legendText = legend ? legend.innerText.trim() : '';
                 const immediateText = el.parentElement?.innerText?.trim() || '';
                 labelText = [legendText, immediateText].filter(Boolean).join(' - ');
+            }
+
+            // Fallback: check enclosing field container (e.g. Ashby fieldEntry label sibling)
+            if (!labelText) {
+                const container = el.closest('[class*="fieldEntry"], [class*="field"], [class*="question"], .form-group, fieldset');
+                if (container) {
+                    const lbl = container.querySelector('label, legend, [class*="label"]');
+                    if (lbl && !lbl.contains(el)) {
+                        labelText = lbl.innerText.trim();
+                    }
+                }
             }
 
             // Check placeholder
