@@ -333,6 +333,7 @@ export async function runRecurringCycle({
         // Stage 2: Worker Batch (Queue Consumer -> Preparation -> Standing Policy Evaluation)
         updateRunnerLockStage(effectiveLockPath, 'WORKER_BATCH');
         const workerResult = await runBoundedStage('worker', async () => {
+            if (batchLimit === 0) return { totalProcessed: 0, skipped: true };
             return await runWorkerBatch({
                 batchSize: batchLimit,
                 standingPolicyOverrides: { auto_submit_enabled: false }, // Enforce supervised staging
