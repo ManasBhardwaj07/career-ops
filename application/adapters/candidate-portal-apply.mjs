@@ -12,7 +12,10 @@ export class CandidatePortalApplyAdapter extends BaseApplyAdapter {
             if (verification.blocked) return verification;
             const state = await page.evaluate(() => {
                 const visible = el => Boolean(el.getClientRects().length) && getComputedStyle(el).visibility !== 'hidden';
-                const fields = [...document.querySelectorAll('input:not([type=hidden]), textarea, select')].filter(visible);
+                // A listing can expose a global search box alongside a one-click Apply button.
+                const fields = [...document.querySelectorAll('input:not([type=hidden]), textarea, select')]
+                    .filter(el => visible(el) && !el.closest('search, [role=search], [role=searchbox]') &&
+                        !el.matches('input[type=search], input[name="search" i], input[id="search" i], input[aria-label^="search" i]'));
                 const login = [...document.querySelectorAll('a, button, h1, h2, [role=dialog]')].some(el =>
                     visible(el) && /^(?:log in|login|sign in|sign up|login to apply|sign in to apply)$/i.test(el.innerText.trim()));
                 if (login && !fields.some(el => el.type === 'file' || /first.?name|full.?name|resume/i.test(el.name || el.id))) return { blocked: true, status: 'AUTHENTICATION_REQUIRED', provider: 'login_mfa', reason: 'Sign in to this candidate portal in the visible browser' };

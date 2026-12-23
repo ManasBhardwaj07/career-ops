@@ -108,6 +108,16 @@ try {
         assert((await getAdapterForPortal('instahyre').prepareForm(page)).blocked);
         assert.equal(await page.evaluate(()=>Boolean(window.clicked)),false);
     });
+    await test('Wellfound site search alone cannot qualify a listing as an application form', async () => {
+        await page.setContent('<input type=text id=search name=search aria-label="Search everything"><button type=button onclick="window.sent=true">Apply</button>');
+        const adapter = getAdapterForPortal('wellfound');
+        const result = await adapter.prepareForm(page);
+        assert(result.blocked);
+        assert.equal(result.status, 'NEEDS_USER_INPUT');
+        assert.equal(await page.evaluate(() => Boolean(window.sent)), false);
+        await page.setContent('<input type=search><form><input name=full_name required></form>');
+        assert.equal((await adapter.prepareForm(page)).status, 'CLEAR');
+    });
     await test('navigation or DOM inspection errors fail closed', async () => {
         let calls=0;const fake={evaluate:async()=>{if(!calls++)return {blocked:false,status:'CLEAR'};throw Error('Execution context was destroyed');}};
         const result=await getAdapterForPortal('wellfound').prepareForm(fake);
