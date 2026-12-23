@@ -27,6 +27,9 @@
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import yaml from 'js-yaml';
+import { connectCandidatePortalSession } from './discovery/sessions/edge-cdp.mjs';
+import { sourceQuarantine } from './discovery/source-quarantine.mjs';
+
 import { titleScreening } from './matching/pipeline.mjs';
 import {
     getDb,
@@ -324,6 +327,8 @@ export async function runScanner({
     forceRateLimit = false,
     fetchFn = fetch,
     timeoutMs = 10000,
+    cdpUrl = process.env.CAREER_OPS_CDP_URL || (process.env.CAREER_OPS_TEST === '1' ? null : 'http://127.0.0.1:9333'),
+    quarantine = sourceQuarantine,
     portalsPath = process.env.PORTALS_PATH || DEFAULT_PORTALS_PATH
 } = {}) {
     if (!existsSync(portalsPath)) {
@@ -333,9 +338,12 @@ export async function runScanner({
     const config = parseYaml(readFileSync(portalsPath, 'utf-8'));
     const titleFilter = buildTitleFilter(config.title_filter || {});
     const companies = config.tracked_companies || [];
-    const configuredFeeds = Array.isArray(config.public_feeds) ? config.public_feeds : [];
+    const candidatePortals = (config.candidate_portals || []).filter(portal => portal.enabled !== false);
+    const configuredFeeds = [...(config.public_feeds || []), ...candidatePortals]
+        .filter((entry, index, all) => all.findIndex(other => other.provider === entry.provider) === index);
     const configuredStartupSources = Array.isArray(config.startup_sources) ? config.startup_sources : [];
 
+    const isCandidatePortalFilter = filterSource === 'candidate_portals';
     const isPublicFeedFilter = filterSource && (
         filterSource.toLowerCase() === 'public_feeds' ||
         Object.values(PUBLIC_FEED_PROVIDERS).includes(filterSource.toLowerCase())
@@ -346,7 +354,7 @@ export async function runScanner({
         Object.values(STARTUP_ECOSYSTEM_PROVIDERS).includes(filterSource.toLowerCase())
     );
 
-    const targets = feedsOnly || isPublicFeedFilter || isStartupSourceFilter
+    const targets = feedsOnly || isPublicFeedFilter || isStartupSourceFilter || isCandidatePortalFilter
         ? []
         : companies
             .filter(c => c.enabled !== false)
@@ -365,6 +373,7 @@ export async function runScanner({
             feedTargets = configuredFeeds
                 .filter(f => f && f.enabled !== false && f.provider)
                 .filter(f => {
+                    if (isCandidatePortalFilter) return candidatePortals.some(portal => portal.provider === f.provider);
                     if (!filterSource || filterSource.toLowerCase() === 'public_feeds') return true;
                     return f.provider.toLowerCase() === filterSource.toLowerCase();
                 });
@@ -375,7 +384,7 @@ export async function runScanner({
     }
 
     let startupTargets = [];
-    if (includeFeeds && !atsOnly && !feedsOnly && !filterCompany && !isPublicFeedFilter) {
+    if (includeFeeds && !atsOnly && !feedsOnly && !filterCompany && !isPublicFeedFilter && !isCandidatePortalFilter) {
         if (configuredStartupSources.length > 0) {
             startupTargets = configuredStartupSources
                 .filter(s => s && s.enabled !== false && s.provider)
@@ -389,6 +398,12 @@ export async function runScanner({
         }
     }
 
+    let candidateSession = null;
+    if (cdpUrl && feedTargets.some(target => candidatePortals.some(p => p.provider === target.provider))) {
+        try { candidateSession = await connectCandidatePortalSession(cdpUrl); }
+        catch (error) { console.log(`[Candidate portals] CDP unavailable: ${error.message}`); }
+    }
+    try {
     console.log(`\n==================================================`);
     console.log(`🔍 SQLite Job Discovery Scanner (Milestone 2A + Phase 4C)`);
     console.log(`==================================================`);
@@ -397,6 +412,7 @@ export async function runScanner({
     const summary = {
         scanned: 0,
         feedsScanned: 0,
+        candidatePortalsScanned: 0,
         skippedPolicy: 0,
         skippedRateLimit: 0,
         blockedCredentials: [],
@@ -634,12 +650,38 @@ export async function runScanner({
             });
         }
 
-        const fetchResult = await reg.fetcher({
-            ...(feedCfg.options || {}),
-            ...(maxFeedPages ? { maxPages: Math.min(feedCfg.options?.maxPages ?? maxFeedPages, maxFeedPages) } : {}),
-            fetchFn,
-            timeoutMs
-        });
+        const isCandidatePortal = candidatePortals.some(portal => portal.provider === provider);
+        let fetchResult;
+        if (isCandidatePortal && quarantine.isSourceQuarantined(provider)) {
+            fetchResult = {jobs: [], status: 'QUARANTINED', error: 'Source quarantine requires operator review'};
+        } else {
+            try {
+                const inspection = isCandidatePortal && candidateSession ? await candidateSession.inspect(provider) : null;
+                fetchResult = inspection?.blocked ? {jobs: [], status: inspection.status, message: inspection.reason} : await reg.fetcher({
+                    ...(feedCfg.options || {}),
+                    ...(maxFeedPages ? { maxPages: Math.min(feedCfg.options?.maxPages ?? maxFeedPages, maxFeedPages) } : {}),
+                    fetchFn: candidateSession?.sessionProviders.includes(provider)
+                        ? (url, options) => candidateSession.fetch(provider, url, options)
+                        : (url, options = {}) => fetchFn(url, {...options, signal: options.signal || AbortSignal.timeout(timeoutMs)}),
+                    ...(candidateSession ? {vault: candidateSession.vault} : {}),
+                    ...(dryRun ? {quarantine: {isSourceQuarantined: key => quarantine.isSourceQuarantined(key), getSourceQuarantineStatus: key => quarantine.getSourceQuarantineStatus(key), recordSourceRun: () => {}}} : {quarantine}), timeoutMs
+                });
+            } catch (error) { fetchResult = {jobs: [], status: 'ERROR', error: error.message}; }
+        }
+        if (isCandidatePortal) {
+            summary.candidatePortalsScanned++;
+            if (fetchResult.quarantined && !fetchResult.status) fetchResult.status = 'QUARANTINED';
+            if (!fetchResult.status && /HTTP (?:403|429)/i.test(fetchResult.error || '')) fetchResult.status = 'BLOCKED_BY_WAF';
+        }
+        if (isCandidatePortal && fetchResult.status && !['SUCCESS', 'OK'].includes(fetchResult.status) && !fetchResult.jobs?.length) {
+            summary.byFeed[provider] = {source_type: provider, status: fetchResult.status, reason: fetchResult.message || fetchResult.error || null,
+                fetched_count: 0, normalized_count: 0, inserted_count: 0};
+            console.log(`${fetchResult.status}: ${fetchResult.message || fetchResult.error || ''}`);
+            if (scanId) updateSourceScan(scanId, {completed_at: new Date().toISOString(),is_complete: 0,
+                errors: 1,error_details: fetchResult.status + ': ' + (fetchResult.message || fetchResult.error || '')});
+            if (!dryRun && !['AUTHENTICATION_REQUIRED','SESSION_EXPIRED','QUARANTINED'].includes(fetchResult.status)) quarantine.recordSourceRun(provider,{jobsFound:0,error:new Error(fetchResult.message || fetchResult.error || fetchResult.status)});
+            continue;
+        }
 
         const jobs = fetchResult?.jobs || [];
         const hasFatalError = !fetchResult || (fetchResult.error && jobs.length === 0);
@@ -856,6 +898,7 @@ export async function runScanner({
     console.log(`==================================================\n`);
 
     return summary;
+    } finally { await candidateSession?.close(); }
 }
 
 async function main() {
@@ -866,6 +909,8 @@ async function main() {
     const atsOnly = args.includes('--ats-only') || args.includes('--fast');
     const forceRateLimit = args.includes('--force-rate-limit');
 
+    const cdpIndex = args.indexOf('--cdp');
+    const cdpUrl = cdpIndex >= 0 ? (args[cdpIndex + 1]?.startsWith('--') ? 'http://127.0.0.1:9333' : args[cdpIndex + 1] || 'http://127.0.0.1:9333') : process.env.CAREER_OPS_CDP_URL;
     const cf = args.indexOf('--company');
     const filterCompany = cf !== -1 ? args[cf + 1] : null;
 
@@ -880,7 +925,8 @@ async function main() {
             feedsOnly,
             includeFeeds: !noFeeds,
             atsOnly,
-            forceRateLimit
+            forceRateLimit,
+            cdpUrl
         });
     } finally {
         closeDb();

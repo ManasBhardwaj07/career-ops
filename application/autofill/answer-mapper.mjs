@@ -76,6 +76,7 @@ export function detectIntentFromField(field = {}) {
     if (txt.includes('cover letter')) return CANONICAL_INTENTS.COVER_LETTER;
     if (txt.includes('message to hiring') || txt.includes('note to hiring') || txt.includes('additional info')) return CANONICAL_INTENTS.MESSAGE_TO_HIRING_TEAM;
     if (txt.includes('why') && (txt.includes('company') || txt.includes('us') || txt.includes('join'))) return CANONICAL_INTENTS.WHY_COMPANY;
+    if (/why.*(?:hire|hired)|brief.*pitch/.test(txt)) return CANONICAL_INTENTS.WHY_ROLE;
     if (txt.includes('why') && (txt.includes('role') || txt.includes('position'))) return CANONICAL_INTENTS.WHY_ROLE;
     if (txt.includes('best work') || txt.includes('proudest') || txt.includes('favorite project')) return CANONICAL_INTENTS.BEST_WORK;
     if (txt.includes('notice period') || txt.includes('how soon can you start')) return CANONICAL_INTENTS.NOTICE_PERIOD;
@@ -944,7 +945,7 @@ export function recordUserAnswer({
         answerValue = validation.normalizedValue;
     }
 
-    const STRICTLY_PER_APP_PATTERN = /\b(?:how did you hear|referral|referred by|why\s+(?:this\s+)?company|why\s+us|why\s+join|previously\s+(?:worked|employed)|prior\s+employment|consent|attest|certify|acknowledge|gender|race|ethnicity|veteran|disability)\b/i;
+    const STRICTLY_PER_APP_PATTERN = /\b(?:employer[_\s]+application[_\s]+url|how did you hear|referral|referred by|why\s+(?:this\s+)?company|why\s+us|why\s+join|previously\s+(?:worked|employed)|prior\s+employment|consent|attest|certify|acknowledge|gender|race|ethnicity|veteran|disability)\b/i;
     const combinedQuestionText = `${questionKey} ${questionText || ''}`;
     const isPerAppOnly = STRICTLY_PER_APP_PATTERN.test(combinedQuestionText);
 

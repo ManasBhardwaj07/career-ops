@@ -192,6 +192,10 @@ export class WellfoundAdapter {
             }
 
             const data = JSON.parse(rawText);
+            if (Array.isArray(data.errors) && data.errors.length) {
+                return {jobs: [], status: 'UPSTREAM_ERROR', authenticated: false,
+                    message: 'Wellfound GraphQL feed returned errors and needs endpoint/schema verification.', portal: 'wellfound'};
+            }
             const jobs = this.parseResponse(data);
 
             return {

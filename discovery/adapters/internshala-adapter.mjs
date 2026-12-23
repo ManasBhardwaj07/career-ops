@@ -15,7 +15,8 @@ export const INTERNSHALA_BASE_URL = 'https://internshala.com';
 export const INTERNSHALA_API_ENDPOINT = 'https://internshala.com/api/v1/internships/search';
 
 export class InternshalaAdapter {
-    constructor({ fetchFn = fetch } = {}) {
+    constructor({ fetchFn = fetch, quarantine = sourceQuarantine } = {}) {
+        this.quarantine = quarantine;
         this.fetchFn = fetchFn;
         this.provider = 'internshala';
     }
@@ -110,8 +111,8 @@ export class InternshalaAdapter {
      * Fetches and normalizes Internshala listings.
      */
     async fetchJobs({ query = 'full stack', location = 'india' } = {}) {
-        if (sourceQuarantine.isSourceQuarantined('internshala')) {
-            const status = sourceQuarantine.getSourceQuarantineStatus('internshala');
+        if (this.quarantine.isSourceQuarantined('internshala')) {
+            const status = this.quarantine.getSourceQuarantineStatus('internshala');
             return {
                 jobs: [],
                 quarantined: true,
@@ -125,11 +126,11 @@ export class InternshalaAdapter {
             const data = await res.json();
             const jobs = this.parseResponse(data);
 
-            sourceQuarantine.recordSourceRun('internshala', { jobsFound: jobs.length });
+            this.quarantine.recordSourceRun('internshala', { jobsFound: jobs.length });
             return { jobs, quarantined: false };
         } catch (err) {
-            sourceQuarantine.recordSourceRun('internshala', { jobsFound: 0, error: err });
-            return { jobs: [], quarantined: sourceQuarantine.isSourceQuarantined('internshala'), error: err.message };
+            this.quarantine.recordSourceRun('internshala', { jobsFound: 0, error: err });
+            return { jobs: [], quarantined: this.quarantine.isSourceQuarantined('internshala'), error: err.message };
         }
     }
 }

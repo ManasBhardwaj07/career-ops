@@ -7,6 +7,13 @@
  */
 
 export const PORTAL_TYPES = {
+    HIRIST: 'hirist',
+    INTERNSHALA: 'internshala',
+    INSTAHYRE: 'instahyre',
+    WELLFOUND: 'wellfound',
+    CUTSHORT: 'cutshort',
+    WORKABLE: 'workable',
+    RECRUITEE: 'recruitee',
     GREENHOUSE: 'greenhouse',
     LEVER: 'lever',
     ASHBY: 'ashby',
@@ -20,9 +27,18 @@ export const PORTAL_TYPES = {
  */
 export async function detectApplicationPortal(url, page = null) {
     const urlLower = (url || '').toLowerCase();
+    let hostname = '';
+    try { hostname = new URL(url).hostname.toLowerCase(); } catch {}
+    for (const [domain, type] of Object.entries({ 'internshala.com': 'internshala', 'instahyre.com': 'instahyre',
+        'wellfound.com': 'wellfound', 'cutshort.io': 'cutshort', 'workable.com': 'workable', 'recruitee.com': 'recruitee',
+        'hirist.com': 'hirist', 'hirist.tech': 'hirist' })) {
+        if (hostname === domain || hostname.endsWith('.' + domain)) return { type, confidence: 0.95, reason: `URL matches ${domain}` };
+    }
+
+    const domainMatches = domain => hostname === domain || hostname.endsWith('.' + domain);
 
     // 1. URL pattern heuristics (highest confidence)
-    if (urlLower.includes('greenhouse.io')) {
+    if (domainMatches('greenhouse.io')) {
         return {
             type: PORTAL_TYPES.GREENHOUSE,
             confidence: 0.95,
@@ -30,7 +46,7 @@ export async function detectApplicationPortal(url, page = null) {
         };
     }
 
-    if (urlLower.includes('jobs.lever.co') || urlLower.includes('lever.co')) {
+    if (domainMatches('lever.co')) {
         return {
             type: PORTAL_TYPES.LEVER,
             confidence: 0.95,
@@ -38,7 +54,7 @@ export async function detectApplicationPortal(url, page = null) {
         };
     }
 
-    if (urlLower.includes('jobs.ashbyhq.com') || urlLower.includes('ashbyhq.com')) {
+    if (domainMatches('ashbyhq.com')) {
         return {
             type: PORTAL_TYPES.ASHBY,
             confidence: 0.95,
@@ -46,7 +62,7 @@ export async function detectApplicationPortal(url, page = null) {
         };
     }
 
-    if (urlLower.includes('myworkdayjobs.com') || urlLower.includes('workday.com')) {
+    if (domainMatches('myworkdayjobs.com') || domainMatches('workday.com')) {
         return {
             type: PORTAL_TYPES.WORKDAY,
             confidence: 0.95,
@@ -54,7 +70,7 @@ export async function detectApplicationPortal(url, page = null) {
         };
     }
 
-    if (urlLower.includes('smartrecruiters.com')) {
+    if (domainMatches('smartrecruiters.com')) {
         return {
             type: PORTAL_TYPES.SMARTRECRUITERS,
             confidence: 0.95,

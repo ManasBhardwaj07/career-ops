@@ -81,7 +81,7 @@ export async function confirmSubmission(page, adapter, {
 
     while (Date.now() - startTime < timeoutMs) {
         const currentUrl = page.url();
-        const matchedPat = URL_CONFIRMATION_PATTERNS.find(pat => {
+        const matchedPat = !adapter?.requiresScopedConfirmation && URL_CONFIRMATION_PATTERNS.find(pat => {
             try { return new URL(currentUrl).pathname.toLowerCase().replace(/\/$/, '').endsWith(pat); }
             catch { return false; }
         });
@@ -119,7 +119,7 @@ export async function confirmSubmission(page, adapter, {
             confirmation = adapter ? await adapter.detectConfirmation(page) : null;
 
             // 2. URL confirmation pattern check
-            if (!confirmation) {
+            if (!confirmation && !adapter?.requiresScopedConfirmation) {
                 try {
                     const currentUrl = (page.url ? page.url() : '') || '';
                     const matchedPat = URL_CONFIRMATION_PATTERNS.find(pat => {
@@ -137,7 +137,7 @@ export async function confirmSubmission(page, adapter, {
             }
 
             // 3. Fallback DOM body text check
-            if (!confirmation) {
+            if (!confirmation && !adapter?.requiresScopedConfirmation) {
                 confirmation = await page.evaluate((phrases) => {
                     const text = document.body ? document.body.innerText.toLowerCase() : '';
                     for (const phrase of phrases) {

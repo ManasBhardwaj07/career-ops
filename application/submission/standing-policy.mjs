@@ -22,6 +22,9 @@ export const STANDING_DECISIONS = {
 export const DEFAULT_STANDING_POLICY = {
     // Safety gate: must be explicitly true in config or runtime options to auto-submit
     auto_submit_enabled: false,
+    profile_resume_mode: false,
+    profile_resume_portals: [],
+    profile_resume_approvals: {},
 
     // Recommendation and match thresholds
     min_score_threshold: 0.70,
@@ -200,6 +203,19 @@ export function evaluateStandingAuthorization({
     }
 
     const pendingQuestions = metadata.pendingQuestions || [];
+    if (metadata.profileResumeUsed) {
+        const proof = metadata.profileResume;
+        const approval = policy.profile_resume_approvals?.[proof?.portal];
+        if (!policy.profile_resume_mode || !policy.profile_resume_portals?.includes(proof?.portal) ||
+            !['hirist','instahyre','cutshort'].includes(proof?.portal) || !proof?.verified ||
+            proof.portal !== source || proof.resumeVersionId !== application.resume_version_id ||
+            !approval?.approved_at || approval.resume_version_id !== proof.resumeVersionId ||
+            approval.sha256?.toLowerCase() !== proof.sha256 ||
+            approval.profile_snapshot_sha256 !== proof.profileSnapshotSha256) {
+            return { authorized: false, decision: STANDING_DECISIONS.PREPARE_AND_PAUSE,
+                reason: 'Profile resume requires matching explicit portal, document and account-profile approval', checks };
+        }
+    }
     const unmappedRequired = metadata.unmappedRequired || [];
     const sensitivePending = pendingQuestions.filter(q => q.isSensitive && !q.confirmedByUser);
 

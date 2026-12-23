@@ -1,7 +1,9 @@
 import { detectHumanVerification } from './browser/challenge-detector.mjs';
 import { saveHumanCheckpoint } from './browser/human-checkpoint.mjs';
 import { confirmSubmission } from './submission/confirm-submission.mjs';
-import { reconcileSubmissionOutcome } from './submission/reconcile-outcome.mjs';
+import { reconcileSubmissionOutcome, reconcileObservedApplication } from './submission/reconcile-outcome.mjs';
+import { DEFAULT_STANDING_POLICY, getStandingPolicyConfig } from './submission/standing-policy.mjs';
+import { getApprovedProfileResume, resolveApplicationResume } from './documents/profile-resume.mjs';
 /**
  * application/apply.mjs — Universal Application Execution Engine
  *
@@ -50,6 +52,7 @@ import {
 
 import { evaluateJobOffer } from '../matching/pipeline.mjs';
 import { verifySingleJob } from '../verification/verify-jobs.mjs';
+import { isAggregatorListing, isRestrictedJobBoardUrl, resolveOutboundApplyUrl, toApplicationUrl } from './detection/resolve-apply-url.mjs';
 
 import { generateResume } from '../resume/generate-resume.mjs';
 import { createBrowserSession } from './browser/session.mjs';
@@ -191,6 +194,46 @@ async function captureReviewScreenshot(page, applicationId, logger, outputDir = 
 /**
  * Runs the complete application execution workflow for a job posting.
  */
+async function resolveEmployerApplicationPage(page, portalUrl, job, applicationId, session) {
+    if (!isAggregatorListing(portalUrl)) return {url:portalUrl};
+    const check = await detectHumanVerification(page);
+    if (check.blocked) { await session.preserveForHuman?.(); return {paused: await saveHumanCheckpoint(page,applicationId,check)}; }
+    let raw = {}; try { raw = JSON.parse(job.raw_json || '{}'); } catch {}
+    const metadata = JSON.parse(getApplication(applicationId).execution_metadata_json || '{}');
+    const confirmedUrl = metadata.pendingQuestions?.find(q => q.key === 'employer_application_url' && q.status === 'answered')?.answerValue;
+    const resolved = await resolveOutboundApplyUrl(page,portalUrl,{hints:[raw.applicationLink,raw.apply_url,raw.applyUrl],confirmedUrl});
+    if (resolved.status === 'NOT_FOUND' && (await detectApplicationPortal(portalUrl)).type === 'hirist') {
+        // Native inspection replaces the old external-URL-only checkpoint.
+        // The Hirist adapter still blocks any unverified saved-profile Apply.
+        updateApplicationExecution(applicationId, {
+            portal_type: 'hirist', portal_url: portalUrl,
+            execution_metadata_json: {...metadata, pendingQuestions: (metadata.pendingQuestions || [])
+                .filter(q => q.key !== 'employer_application_url' || q.status === 'answered')}
+        });
+        return {url: portalUrl};
+    }
+    if (resolved.status !== 'RESOLVED') {
+        const question = {key:'employer_application_url',label:'What is the exact employer ATS application URL for this role?',
+            type:'url',required:true,isSensitive:false,status:'pending',scope:'application'};
+        updateApplicationExecution(applicationId,{execution_metadata_json:{...metadata,pendingQuestions:[
+            ...(metadata.pendingQuestions || []).filter(q => q.key !== question.key),question]}});
+        await session.preserveForHuman?.();
+        return {paused: await saveHumanCheckpoint(page,applicationId,{status:'NEEDS_USER_INPUT',
+            reason:`Employer ATS link ${resolved.status.toLowerCase()}. An exact employer vacancy URL is required to continue.`})};
+    }
+    const url = toApplicationUrl(resolved.url);
+    await session.navigate(url); await waitForFormControls(page);
+    return {url};
+}
+
+async function reconcileAlreadyApplied(page, applicationId, readiness) {
+    if (readiness.status !== 'ALREADY_APPLIED') return null;
+    const dir = resolve('output/screenshots'); mkdirSync(dir, {recursive:true});
+    const screenshot = resolve(dir, `${applicationId.replace(/[^a-z0-9_-]/gi, '_')}_observed_applied.png`);
+    await page.screenshot({path:screenshot,fullPage:true});
+    return reconcileObservedApplication(applicationId, readiness.confirmation, screenshot);
+}
+
 export async function runApplicationWorkflow(jobId, options = {}) {
     const {
         headless = true,
@@ -204,6 +247,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
     } = options;
 
     logger(`Initiating application workflow for job: ${jobId}`);
+    if (isRestrictedJobBoardUrl(jobId)) throw new Error('PERMISSION_REQUIRED: provide the external employer ATS URL instead of a native Naukri, Indeed or LinkedIn application');
 
     // ── 1. Load Job & Verify Active Status ────────────────────────────────────
     let job = getJob(jobId);
@@ -254,6 +298,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
     if (!job) {
         throw new Error(`Job posting not found in SQLite: ${jobId}`);
     }
+    if (isRestrictedJobBoardUrl(job.job_url)) throw new Error('PERMISSION_REQUIRED: native Naukri, Indeed and LinkedIn applications are outside the permitted automation scope');
 
     if (job.status === 'discovered' && !options.skipLivenessCheck) {
         await verifySingleJob(job, { ...(options.livenessOptions || {}), dryRun: false });
@@ -335,11 +380,13 @@ export async function runApplicationWorkflow(jobId, options = {}) {
     }
 
     // ── 5. Select or Generate Job-Specific Resume ─────────────────────────────
-    let resumeVersion = null;
-    let resumePath = null;
+    const profileResumePolicy = options.profileResumePolicy ||
+        (process.env.CAREER_OPS_TEST === '1' ? DEFAULT_STANDING_POLICY : getStandingPolicyConfig());
+    let resumeVersion = getApprovedProfileResume(job.source, profileResumePolicy);
+    let resumePath = resumeVersion?.file_path || null;
 
     // Check if a tailored resume version already exists for this job
-    if (existingApp?.resume_version_id && !options.forceCompile) {
+    if (!resumeVersion && existingApp?.resume_version_id && !options.forceCompile) {
         resumeVersion = getResumeVersion(existingApp.resume_version_id);
         if (resumeVersion?.file_path && existsSync(resumeVersion.file_path)) {
             resumePath = resumeVersion.file_path;
@@ -400,12 +447,17 @@ export async function runApplicationWorkflow(jobId, options = {}) {
 
     try {
         let portalUrl = job.job_url || job.id;
+        if (['workable','recruitee'].includes(job.source)) {
+            let raw = {}; try { raw = JSON.parse(job.raw_json || '{}'); } catch {}
+            portalUrl = toApplicationUrl(portalUrl, {source: job.source, boardIdentifier: company?.board_identifier, raw});
+        }
         const initialDetected = await detectApplicationPortal(portalUrl);
         if (initialDetected.type === 'ashby' && !portalUrl.includes('/application')) {
             portalUrl = portalUrl.replace(/\/$/, '') + '/application';
         } else if (initialDetected.type === 'lever' && !portalUrl.includes('/apply')) {
             portalUrl = portalUrl.replace(/\/$/, '') + '/apply';
         }
+        if (['workable','recruitee'].includes(initialDetected.type)) portalUrl = toApplicationUrl(portalUrl);
         logger(`Navigating to portal URL: ${portalUrl}`);
 
         updateApplicationState(applicationId, APPLICATION_STATES.PORTAL_OPENED, {
@@ -421,14 +473,27 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             await installSubmitLock(page);
         } else {
             await session.navigate(portalUrl);
-            await waitForFormControls(page);
+            if (!isAggregatorListing(portalUrl)) await waitForFormControls(page);
         }
 
         // ── 8. Detect Portal Platform & Resolve Adapter ───────────────────────
+        const employerPage = await resolveEmployerApplicationPage(page,portalUrl,job,applicationId,session);
+        if (employerPage.paused) return employerPage.paused;
+        portalUrl = employerPage.url;
+
         detectedPortal = await detectApplicationPortal(portalUrl, page);
         logger(`Detected application platform: ${detectedPortal.type} (confidence: ${detectedPortal.confidence})`);
 
-        currentAdapter = getAdapterForPortal(detectedPortal.type, { logger });
+        currentAdapter = getAdapterForPortal(detectedPortal.type, { logger, job, resumeVersion, profileResumePolicy,
+            profileResumeInspector: options.profileResumeInspector });
+        updateApplicationExecution(applicationId, {portal_type: detectedPortal.type, portal_url: portalUrl});
+        if (currentAdapter.prepareForm) {
+            const readiness = await currentAdapter.prepareForm(page);
+            const reconciled = await reconcileAlreadyApplied(page, applicationId, readiness);
+            if (reconciled) return reconciled;
+            if (readiness.blocked) { await session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, readiness); }
+        }
+
 
         updateApplicationExecution(applicationId, {
             portal_type: detectedPortal.type,
@@ -481,13 +546,13 @@ export async function runApplicationWorkflow(jobId, options = {}) {
 
         // ── 12. Attach Resume PDF ─────────────────────────────────────────────
         logger(`Attaching verified resume: ${resumePath}`);
-        const resumeAttachResult = await currentAdapter.attachResume(page, {
-            resumeVersion,
-            pdfPath: resumePath
-        });
+        const resumeAttachResult = await resolveApplicationResume(page, currentAdapter, resumeVersion, resumePath, profileResumePolicy);
+        const resumeDocumentVerified = resumeAttachResult.success || resumeAttachResult.profileResumeVerified === true;
 
-        if (!resumeAttachResult.success) {
+        if (!resumeDocumentVerified) {
             logger(`⚠️ Resume attachment could not locate file input: ${resumeAttachResult.error}`);
+        } else if (resumeAttachResult.profileResumeVerified) {
+            logger('Verified the approved saved profile resume; no per-job file upload performed');
         } else {
             logger(`Resume attached successfully via ${resumeAttachResult.targetSelector}`);
         }
@@ -520,6 +585,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 candidateEmail: contactInfo.candidateEmail,
                 candidatePhone: contactInfo.candidatePhone,
                 resumeVersion,
+                profileResume: resumeAttachResult.profileResume || null,
                 mappedFields: fieldMapping.mappings,
                 submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW',
                 outputDir: options.reviewPacketsDir || options.outputDir
@@ -616,11 +682,11 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             adapter: currentAdapter
         });
 
-        const canReachReadyForReview = validationResult.valid && (!requiresResumeAttachment || resumeAttachResult.success) && !nextStepResult.blockedSubmit;
+        const canReachReadyForReview = validationResult.valid && (!requiresResumeAttachment || resumeDocumentVerified) && !nextStepResult.blockedSubmit;
         if (!canReachReadyForReview) {
             const blockerMsg = nextStepResult.blockedSubmit
                 ? nextStepResult.reason
-                : (!resumeAttachResult.success && requiresResumeAttachment
+                : (!resumeDocumentVerified && requiresResumeAttachment
                     ? `Resume attachment failed: ${resumeAttachResult.error || 'No verified resume upload control attached'}`
                     : `Form validation failed: ${(validationResult.errors || []).join('; ')}`);
             logger(`⚠️ Cannot reach READY_FOR_REVIEW: ${blockerMsg}`);
@@ -646,6 +712,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 candidateEmail: contactInfo.candidateEmail,
                 candidatePhone: contactInfo.candidatePhone,
                 resumeVersion,
+                profileResume: resumeAttachResult.profileResume || null,
                 mappedFields: fieldMapping.mappings,
                 validationResult,
                 submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW',
@@ -661,6 +728,8 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                     fieldsDetected: fieldMapping.mappings.length,
                     fieldsMapped: fieldMapping.mappedCount,
                     resumeAttached: resumeAttachResult.success,
+                    profileResumeUsed: Boolean(resumeAttachResult.profileResumeVerified),
+                    profileResume: resumeAttachResult.profileResume || null,
                     validationPassed: validationResult.valid,
                     validationErrors: validationResult.errors || [],
                     screenshotPath
@@ -684,7 +753,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
         updateApplicationState(applicationId, APPLICATION_STATES.READY_FOR_REVIEW, {
             actor: 'system',
             eventType: 'ready_for_review',
-            message: 'Form fields populated, resume attached, ready for human review'
+            message: 'Form fields and application resume verified, ready for human review'
         });
 
         const contactInfo = extractCandidateContact(options, candidateFacts);
@@ -699,6 +768,7 @@ export async function runApplicationWorkflow(jobId, options = {}) {
             candidateEmail: contactInfo.candidateEmail,
             candidatePhone: contactInfo.candidatePhone,
             resumeVersion,
+            profileResume: resumeAttachResult.profileResume || null,
             mappedFields: fieldMapping.mappings,
             validationResult,
             submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW',
@@ -713,6 +783,8 @@ export async function runApplicationWorkflow(jobId, options = {}) {
                 fieldsDetected: fieldMapping.mappings.length,
                 fieldsMapped: fieldMapping.mappedCount,
                 resumeAttached: resumeAttachResult.success,
+                profileResumeUsed: Boolean(resumeAttachResult.profileResumeVerified),
+                profileResume: resumeAttachResult.profileResume || null,
                 validationPassed: validationResult.valid,
                 coverLetter,
                 completedFields: snapshotMappedFields(fieldMapping.mappings),
@@ -813,6 +885,9 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
     if (!job) {
         throw new Error(`Associated job posting not found: ${app.job_id}`);
     }
+    if (!attempted && (isRestrictedJobBoardUrl(job.job_url) || isRestrictedJobBoardUrl(app.portal_url))) {
+        throw new Error('PERMISSION_REQUIRED: use an external employer ATS URL for Naukri, Indeed or LinkedIn');
+    }
     if (!attempted && job.status !== 'active') {
         throw new Error(`Job posting is no longer active (status: ${job.status}). Continuation aborted.`);
     }
@@ -875,6 +950,8 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         });
     }
 
+    const profileResumePolicy = options.profileResumePolicy ||
+        (process.env.CAREER_OPS_TEST === '1' ? DEFAULT_STANDING_POLICY : getStandingPolicyConfig());
     let resumeVersion = null;
     let resumePath = null;
     if (app.resume_version_id) {
@@ -882,6 +959,16 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         // attachResume. Reconciliation is explicit via scripts/reconcile-resumes.mjs.
         resumeVersion = getResumeVersion(app.resume_version_id);
         if (resumeVersion) resumePath = resumeVersion.file_path;
+    }
+
+    if (!attempted) {
+        const approvedProfile = getApprovedProfileResume(job.source, profileResumePolicy);
+        if (approvedProfile && approvedProfile.id !== resumeVersion?.id) {
+            if (submit) throw new Error('Approved profile resume changed; stage and review again before submission');
+            resumeVersion = approvedProfile; resumePath = approvedProfile.file_path;
+            updateApplicationExecution(applicationId, {resume_version_id: approvedProfile.id});
+            app.resume_version_id = approvedProfile.id;
+        }
     }
 
     // If submit mode, pre-flight policy check before launching browser
@@ -922,7 +1009,11 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
     let reviewPacket = null;
 
     try {
-        const portalUrl = app.portal_url || job.job_url || job.id;
+        let portalUrl = app.portal_url || job.job_url || job.id;
+        if (!recoveryCheckpoint && ['workable','recruitee'].includes(job.source)) {
+            let raw = {}; try { raw = JSON.parse(job.raw_json || '{}'); } catch {}
+            portalUrl = toApplicationUrl(portalUrl, {source: job.source, boardIdentifier: company?.board_identifier, raw});
+        }
         const page = await session.getPage();
         await installSubmitLock(page);
 
@@ -950,10 +1041,23 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             return { applicationId, status: 'UNCERTAIN_OUTCOME', blockedBy: outcome.blockedBy, reason: outcome.reason };
         }
         if (recoveryCheckpoint) updateApplicationState(applicationId, APPLICATION_STATES.FORM_FILLING, { actor: 'user', eventType: 'human_verification_resolved', message: 'Verification resolved; rechecking form and attachment' });
-        await waitForFormControls(page);
+        if (!isAggregatorListing(portalUrl)) await waitForFormControls(page);
+
+        const employerPage = await resolveEmployerApplicationPage(page,portalUrl,job,applicationId,session);
+        if (employerPage.paused) return employerPage.paused;
+        portalUrl = employerPage.url;
 
         detectedPortal = await detectApplicationPortal(portalUrl, page);
-        currentAdapter = getAdapterForPortal(detectedPortal.type, { logger });
+        currentAdapter = getAdapterForPortal(detectedPortal.type, { logger, job, resumeVersion, profileResumePolicy,
+            profileResumeInspector: options.profileResumeInspector });
+        updateApplicationExecution(applicationId, {portal_type: detectedPortal.type, portal_url: portalUrl});
+        if (currentAdapter.prepareForm) {
+            const readiness = await currentAdapter.prepareForm(page);
+            const reconciled = await reconcileAlreadyApplied(page, applicationId, readiness);
+            if (reconciled) return reconciled;
+            if (readiness.blocked) { await session.preserveForHuman?.(); return await saveHumanCheckpoint(page, applicationId, readiness); }
+        }
+
 
         logger('Scanning DOM and mapping with confirmed answers...');
         const db = getDb();
@@ -1000,15 +1104,9 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
         }
 
         // Reopening the portal requires fresh proof of attachment on the current form.
-        let resumeAttached = false;
-        if (resumePath) {
-            logger(`Attaching resume PDF: ${resumePath}`);
-            const attachRes = await currentAdapter.attachResume(page, {
-                resumeVersion,
-                pdfPath: resumePath
-            });
-            resumeAttached = attachRes.success;
-        }
+        const resumeAttachResult = await resolveApplicationResume(page, currentAdapter, resumeVersion, resumePath, profileResumePolicy);
+        const resumeAttached = resumeAttachResult.success;
+        const resumeDocumentVerified = resumeAttached || resumeAttachResult.profileResumeVerified === true;
 
         const coverLetter = await stageCoverLetter({ page, applicationId, job, company, candidateFacts, fieldMapping, options, logger, previous: metadata.coverLetter });
         fillResult = await currentAdapter.fill(page, fieldMapping.mappings);
@@ -1033,6 +1131,10 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             resumeAttached,
             adapter: currentAdapter
         });
+        if (requiresResumeAttachment && !resumeDocumentVerified) {
+            validationResult.valid = false;
+            validationResult.errors.push(resumeAttachResult.error || 'No verified application resume');
+        }
 
         if (submit) {
             // === SUBMISSION PATH ===
@@ -1073,10 +1175,10 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             return submitResult;
         }
 
-        if (!validationResult.valid || (requiresResumeAttachment && !resumeAttached) || nextStepResult.blockedSubmit) {
+        if (!validationResult.valid || (requiresResumeAttachment && !resumeDocumentVerified) || nextStepResult.blockedSubmit) {
             const blockerMsg = nextStepResult.blockedSubmit
                 ? nextStepResult.reason
-                : (!resumeAttached && requiresResumeAttachment
+                : (!resumeDocumentVerified && requiresResumeAttachment
                     ? 'Resume attachment missing or no upload control found on form'
                     : `Form validation failed: ${(validationResult.errors || []).join('; ')}`);
             updateApplicationState(applicationId, APPLICATION_STATES.NEEDS_USER_INPUT, {
@@ -1118,6 +1220,7 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             candidateEmail: contactInfo.candidateEmail,
             candidatePhone: contactInfo.candidatePhone,
             resumeVersion,
+            profileResume: resumeAttachResult.profileResume || null,
             mappedFields: fieldMapping.mappings,
             validationResult,
             submissionPolicy: company?.submission_policy || 'MANUAL_REVIEW',
@@ -1137,6 +1240,8 @@ export async function resumeApplicationWorkflow(applicationId, options = {}) {
             completedFields: snapshotMappedFields(fieldMapping.mappings),
             pendingQuestions: [],
             resumeAttached,
+            profileResumeUsed: Boolean(resumeAttachResult.profileResumeVerified),
+            profileResume: resumeAttachResult.profileResume || null,
             validationPassed: validationResult.valid,
             validationErrors: validationResult.errors,
             lastCheckpointAt: new Date().toISOString()

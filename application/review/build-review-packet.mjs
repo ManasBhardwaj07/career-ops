@@ -26,6 +26,7 @@ export function buildReviewPacket({
     candidateEmail = null,
     candidatePhone = null,
     resumeVersion,
+    profileResume = null,
     resumeValidation = null,
     mappedFields = [],
     validationResult = null,
@@ -73,6 +74,8 @@ export function buildReviewPacket({
             expiresAt: authorization.expires_at
         } : null,
         resume: {
+            mode: profileResume?.verified ? 'profile_resume' : 'per_job_pdf',
+            ...(profileResume?.verified ? { profileProof: profileResume } : {}),
             versionId: resumeVersion?.id,
             variant: resumeVersion?.variant_label,
             filePath: resumeVersion?.file_path,
@@ -109,6 +112,11 @@ export function buildReviewPacket({
         `**Submission Policy:** \`${submissionPolicy}\` | **Authorization:** ${authorization ? `APPROVED (\`${authorization.id}\`)` : 'PENDING USER APPROVAL'}`,
         '',
         '## 1. Resume Document Attachment',
+        `- **Document mode:** ${packetData.resume.mode}`,
+        ...(profileResume?.verified ? [
+            `- **Saved portal resume:** ${profileResume.portal} / ${profileResume.filename}`,
+            ...(profileResume.knownLimitations || []).map(note => `- **Known document limitation:** ${note}`)
+        ] : []),
         ...(uploadFilename ? ['- **Filename on the application form:** ' + uploadFilename] : []),
         `- **Version ID:** \`${packetData.resume.versionId || 'N/A'}\``,
         `- **Variant:** \`${packetData.resume.variant || 'default'}\``,
