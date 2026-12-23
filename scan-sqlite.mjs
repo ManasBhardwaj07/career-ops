@@ -374,7 +374,11 @@ export async function runScanner({
                 .filter(f => f && f.enabled !== false && f.provider)
                 .filter(f => {
                     if (isCandidatePortalFilter) return candidatePortals.some(portal => portal.provider === f.provider);
-                    if (!filterSource || filterSource.toLowerCase() === 'public_feeds') return true;
+                    // A public-only scan must not attach to authenticated candidate portals.
+                    if ((!filterSource && feedsOnly) || filterSource?.toLowerCase() === 'public_feeds') {
+                        return (config.public_feeds || []).some(feed => feed.provider === f.provider);
+                    }
+                    if (!filterSource) return true;
                     return f.provider.toLowerCase() === filterSource.toLowerCase();
                 });
         } else if (isPublicFeedFilter && filterSource.toLowerCase() !== 'public_feeds') {
@@ -679,7 +683,7 @@ export async function runScanner({
             console.log(`${fetchResult.status}: ${fetchResult.message || fetchResult.error || ''}`);
             if (scanId) updateSourceScan(scanId, {completed_at: new Date().toISOString(),is_complete: 0,
                 errors: 1,error_details: fetchResult.status + ': ' + (fetchResult.message || fetchResult.error || '')});
-            if (!dryRun && !['AUTHENTICATION_REQUIRED','SESSION_EXPIRED','QUARANTINED'].includes(fetchResult.status)) quarantine.recordSourceRun(provider,{jobsFound:0,error:new Error(fetchResult.message || fetchResult.error || fetchResult.status)});
+            if (!dryRun && !fetchResult.quarantineRecorded && !['AUTHENTICATION_REQUIRED','SESSION_EXPIRED','QUARANTINED'].includes(fetchResult.status)) quarantine.recordSourceRun(provider,{jobsFound:0,error:new Error(fetchResult.message || fetchResult.error || fetchResult.status)});
             continue;
         }
 

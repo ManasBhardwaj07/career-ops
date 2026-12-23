@@ -256,8 +256,9 @@ export const PUBLIC_FEED_REGISTRY = {
         displayName: 'Internshala',
         endpoint: INTERNSHALA_API_ENDPOINT,
         fetcher: fetchInternshalaJobs,
-        minPollIntervalMs: 60 * 60 * 1000,
-        maxRequestsPerDay: 24,
+        // The scanner counts runs. Each run makes up to six public page requests.
+        minPollIntervalMs: 6 * 60 * 60 * 1000,
+        maxRequestsPerDay: 4,
         requiresCredentials: false,
         attribution: 'Powered by Internshala (https://internshala.com)'
     },

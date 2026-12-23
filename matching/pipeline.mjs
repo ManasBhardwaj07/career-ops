@@ -39,10 +39,12 @@ export const POSITIVE_TITLE_PATTERNS = [
     /\bgraduate\s*engineer\s*trainee\b/i,
     /\b(?:software\s*engineer\s*)?trainee\b/i,
     /\bfresher\s*(?:software\s*engineer|developer|engineer)?\b/i,
-    /\bsoftware\s*engineering\s*intern\b/i
+    // Listing headings may separate the discipline and "Internship" with a dash.
+    /\b(?:full[\s-]*stack|back[\s-]*end|front[\s-]*end|web|software|node(?:\.?js)?|react(?:\.?js|\s*native)?)(?:[\s-]+(?:development|engineering))?[\s–—-]+intern(?:ship)?\b/i
 ];
 
 export const NEGATIVE_TITLE_PATTERNS = [
+    /\b(?:senior|sr\.?)(?=[\s,–—-]|$)/i,
     /\bproduct\s*(?:manager|owner)\b/i,
     /\bsales\b/i,
     /\bbusiness\s*development(?:\s*(?:executive|associate|manager|intern|rep|representative))?\b/i,
@@ -226,6 +228,11 @@ export function normalizeCompensation(text = '', currencyHint = null) {
     }
 
     // 2. Matches annual numeric in Lakhs: "₹400,000" or "400000"
+    const annualRange = text.match(/(?:₹|rs\.?|inr)\s*(\d{1,2},?\d{2},?\d{3})\s*(?:[-–—]|to)\s*(?:₹|rs\.?|inr)?\s*(\d{1,2},?\d{2},?\d{3})\s*\/year\b/i);
+    if (annualRange) {
+        const [minLpa, maxLpa] = annualRange.slice(1).map(value => Number(value.replaceAll(',', '')) / 100000);
+        return { minLpa, maxLpa, rawText: annualRange[0] };
+    }
     const inrAnnual = text.match(/(?:₹|rs\.?|inr)\s*(\d{1,2})[,.]?(\d{2})[,.]?(\d{3})/i);
     if (inrAnnual) {
         const num = parseFloat(inrAnnual[1] + inrAnnual[2] + inrAnnual[3]);
@@ -278,7 +285,7 @@ const FOREIGN_CITIES_STATES = new Map([
 
 const INDIA_LOCATIONS = new Set([
     'india', 'bengaluru', 'bangalore', 'pune', 'hyderabad', 'noida', 'gurgaon', 'gurugram',
-    'mumbai', 'delhi', 'chennai', 'kolkata', 'ahmedabad', 'coimbatore', 'kochi', 'chandigarh', 'jaipur'
+    'mumbai', 'delhi', 'chennai', 'kolkata', 'ahmedabad', 'coimbatore', 'kochi', 'chandigarh', 'jaipur', 'mohali'
 ]);
 
 /**
@@ -312,7 +319,7 @@ export function parseJurisdiction(locationStr) {
 
     // Check India
     for (const ind of INDIA_LOCATIONS) {
-        if (clean.includes(ind)) {
+        if (new RegExp('\\b' + ind + '\\b').test(clean)) {
             return {
                 status: 'RESOLVED',
                 jurisdiction: 'India',

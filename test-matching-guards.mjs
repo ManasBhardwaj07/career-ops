@@ -18,6 +18,8 @@ import crypto from 'node:crypto';
 import { CANDIDATE_SKILL_REGISTRY } from './matching/evidence-model.mjs';
 import {
     titleScreening,
+    parseJurisdiction,
+    normalizeCompensation,
     eligibilityCheck,
     getPriorityWeightForTitle,
     evaluateJobOffer,
@@ -79,7 +81,12 @@ const BLOCKED_TITLES = [
     'Quality Assurance Engineer',
     'Test Automation Engineer',
     'Software Engineer in Test',
-    'Social Media Intern (Instagram)'
+    'Social Media Intern (Instagram)',
+    'Social Media Intern',
+    'Social Media / Web Development Intern',
+    'Senior Full Stack Engineer',
+    'Sr. Frontend Engineering Intern',
+    'Marketing - React Internship'
 ];
 
 for (const title of BLOCKED_TITLES) {
@@ -94,6 +101,15 @@ for (const title of BLOCKED_TITLES) {
 console.log('\n--- 2. Legitimate Engineering Titles & Freshers (M2/M3) ---');
 
 const LEGITIMATE_TECH = [
+    'Full Stack Development Internship',
+    'Full Stack Development - Internship',
+    'Backend Development Internship',
+    'Front-end Engineering Intern',
+    'Web Development – Internship (WFH & Part Time)',
+    'Software Engineering Intern',
+    'Node.js Internship',
+    'React Native Development Intern',
+    'React.js Intern',
     'SDE I',
     'Software Engineer',
     'Full Stack Developer',
@@ -108,6 +124,17 @@ const LEGITIMATE_TECH = [
     'Site Reliability Engineer',
     'Platform Engineer'
 ];
+
+test('Separate monthly stipend from annual conversion salary', () => {
+    const pay = normalizeCompensation('Stipend: ₹ 5,000 - 8,000 /month. On conversion ₹ 240000 to 300000/year');
+    assert.strictEqual(pay.minLpa, 2.4);
+    assert.strictEqual(pay.maxLpa, 3);
+});
+
+test('Resolve Mohali without treating Indiana as India', () => {
+    assert.strictEqual(parseJurisdiction('Mohali').isIndia, true);
+    assert.strictEqual(parseJurisdiction('Indianapolis, Indiana, USA').isIndia, false);
+});
 
 for (const title of LEGITIMATE_TECH) {
     test(`Pass legitimate engineering title: "${title}"`, () => {

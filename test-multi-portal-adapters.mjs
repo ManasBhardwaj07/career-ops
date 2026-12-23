@@ -141,13 +141,84 @@ try {
         } finally { await session.close(); }
         assert.equal(page.isClosed(),false);
     });
+    const card = `<div id="individual_internship_1" data-href='/job/detail/fixture'>
+        <a class="job-title-href">Junior Web Developer</a><p class="company-name">Fixture Employer</p>
+        <p class="row-1-item locations">Pune</p><span class="mobile">INR 500000 /year</span>
+        <i class="ic-16-briefcase"></i><span>1 year(s)</span></div>`;
+    const detail = `<link rel='canonical' href='https://internshala.com/job/detail/fixture'>
+        <div id="individual_internship_1"></div><script type="application/ld+json">
+        {"@type":"JobPosting","title":"Junior Web Developer","description":"<p>Build APIs &amp; tests</p>",
+        "hiringOrganization":{"name":"Fixture Employer"}}</script>`;
+    const response = text => ({ok:true,status:200,text:async()=>text});
+    const { InternshalaAdapter, parseInternshalaCards } = await import('./discovery/adapters/internshala-adapter.mjs');
+    const fixture = fetchFn => new InternshalaAdapter({fetchFn,quarantine:{isSourceQuarantined:()=>false,recordSourceRun:()=>{}}});
+    await test('Internshala SSR binds full job descriptions to a deduplicated listing', async () => {
+        const result = await fixture(async url => response(url.includes('/detail/') ? detail : card + card)).fetchJobs();
+        assert.equal(result.jobs.length,1);
+        const [job] = result.jobs;
+        assert.equal(job.location,'Pune');
+        assert.equal(job.source_job_id,'internshala_1');
+        assert.match(job.description,/1 year\.[\s\S]+500000[\s\S]+Build APIs & tests/);
+        assert.equal(job.applicant_eligibility,null);
+    });
+    await test('Internshala normalizes only explicit Country IN and prioritizes fresher roles', async () => {
+        const fresh = card.replace('1 year(s)','No experience required').replace('Pune','Work from home');
+        const other = card.replace('internship_1','internship_2').replace('fixture','elsewhere');
+        const india = detail.replace('"@type"', '"applicantLocationRequirements":{"@type":"Country","name":"IN"},"@type"');
+        const result = await fixture(async url => response(url.includes('/detail/') ? india : other + fresh))
+            .fetchJobs({maxDetailJobs:1});
+        assert.equal(result.jobs[0].applicant_eligibility,'Open to India');
+        const {eligibilityCheck} = await import('./matching/pipeline.mjs');
+        const remoteGate = facts => eligibilityCheck(result.jobs[0],facts).gates.find(g=>g.gate==='remote_eligibility');
+        assert.equal(remoteGate([]).outcome,'UNKNOWN');
+        assert.equal(remoteGate([{id:'fixture-auth',category:'work_authorization',identifier:'work_authorization_india',
+            value:'Yes',verified:1}]).outcome,'PASS');
+        assert.equal(result.jobs[0].source_job_id,'internshala_1');
+    });
+    await test('Internshala annual INR range reaches the matcher with both endpoints intact', async () => {
+        const {normalizeCompensation} = await import('./matching/pipeline.mjs');
+        const range = card.replace('INR 500000 /year','₹ 3,00,000 - 4,50,000 /year');
+        const result = await fixture(async url=>response(url.includes('/detail/') ? detail : range)).fetchJobs();
+        const parsed = normalizeCompensation(result.jobs[0].description);
+        assert.equal(parsed.minLpa,3);
+        assert.equal(parsed.maxLpa,4.5);
+    });
+    await test('Internshala SSR extracts internship stipends and ignores unrelated links', async () => {
+        const html = card.replace('/job/','/internship/').replace('mobile','stipend').replace('500000 /year','12000 /month');
+        const [entry] = parseInternshalaCards(html);
+        assert(entry.internship);
+        assert.equal(entry.compensation,'INR 12000 /month');
+        assert.throws(()=>parseInternshalaCards(card.replace('/job/detail/fixture','https://other.example/')),/Unrecognized/);
+    });
+    await test('Internshala rejects mismatched identities and skips expired details', async () => {
+        for(const bad of [detail.replace('internship_1','internship_2'),detail.replace('fixture','elsewhere'),detail.replace('Fixture Employer','Other')]){
+            const result = await fixture(async url=>response(url.includes('/detail/') ? bad : card)).fetchJobs();
+            assert.equal(result.status,'ERROR'); assert.equal(result.jobs.length,0);
+        }
+        const expired = detail.replace('"@type"', '"validThrough":"2001-01-01","@type"');
+        const result = await fixture(async url=>response(url.includes('/detail/') ? expired : card)).fetchJobs();
+        assert.equal(result.jobs.length,0); assert(!result.error);
+    });
+    await test('Internshala stops on login, challenges, unknown layouts and HTTP 403 without retries', async () => {
+        for(const [res,status] of [[response('<title>Login</title>'),'AUTHENTICATION_REQUIRED'],
+            [response('Verify you are human'),'BLOCKED_BY_CHALLENGE'],[response('<h1>New layout</h1>'),'ERROR'],
+            [{ok:false,status:403},'BLOCKED_BY_WAF']]){
+            let calls=0;
+            const result=await fixture(async()=>{calls++;return res;}).fetchJobs();
+            assert.equal(result.status,status); assert.equal(calls,1); assert.equal(result.jobs.length,0);
+        }
+    });
     await test('candidate portal scan uses existing registry and respects dry-run isolation', async () => {
         const {runScanner} = await import('./scan-sqlite.mjs');
         const file = join(root,'portals.yml'); writeFileSync(file,'candidate_portals:\n  - provider: internshala\n    enabled: true\n');
         const r = await runScanner({dryRun:true,filterSource:'candidate_portals',portalsPath:file,
             quarantine:{isSourceQuarantined:()=>false,recordSourceRun:()=>{},getSourceQuarantineStatus:()=>null},
-            fetchFn:async()=>({ok:true,status:200,json:async()=>({internships_meta:[{id:1,title:'Junior Software Engineer',company_name:'Fixture Employer',location:'India',url:'https://internshala.com/internship/detail/fixture'}]})})});
+            fetchFn:async url=>response(url.includes('/detail/') ? detail : card)});
         assert.equal(r.candidatePortalsScanned,1); assert.equal(r.normalizedCount,1); assert.equal(r.errors.length,0);
+        const publicOnly = await runScanner({dryRun:true,feedsOnly:true,portalsPath:file,
+            fetchFn:async()=>{throw new Error('Candidate portal contacted by public scan');}});
+        assert.equal(publicOnly.candidatePortalsScanned,0);
+        assert.equal(publicOnly.feedsScanned,0);
     });
     await test('Hirist public GET schema preserves employer, location, experience and early-career filtering', async () => {
         const {HiristAdapter} = await import('./discovery/adapters/hirist-adapter.mjs');
